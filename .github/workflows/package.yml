@@ -1,0 +1,86 @@
+name: Test package
+
+# Started by hand. The package contains MediaTek firmware and is signed with a throw-away test certificate.
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Debug has trace messages, Release has none
+        type: choice
+        options: [Debug, Release]
+        default: Debug
+
+permissions:
+  contents: read
+
+env:
+  FIRMWARE_URL: https://gitlab.com/kernel-firmware/linux-firmware/-/raw/94646b716e133b4d038d1508a48e2a10da07076a
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ARM64, x64]
+    runs-on: windows-2022
+    env:
+      OUT: vs/${{ matrix.platform }}/${{ inputs.configuration }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the firmware
+        shell: bash
+        working-directory: firmware
+        run: |
+          grep -v '^#' SHA256SUMS | while read -r _ name; do
+            case "$name" in LICENCE*) dir=LICENSES ;; *) dir=mediatek ;; esac
+            curl -fsSL --retry 3 -o "$name" "$FIRMWARE_URL/$dir/$name"
+          done
+          grep -v '^#' SHA256SUMS | sha256sum --check --strict
+      - name: Locate MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64 # this WDK has no 32-bit InfVerif.dll
+      - name: Build, make the catalog and test-sign
+        run: msbuild vs\mt7921u.vcxproj /p:Configuration=${{ inputs.configuration }} /p:Platform=${{ matrix.platform }} /p:SignMode=TestSign /m
+      - name: Collect the package
+        shell: bash
+        run: |
+          ls -l "$OUT" "$OUT/mt7921u"
+          mkdir package
+          cp "$OUT"/mt7921u/* "$OUT/mt7921u.cer" firmware/LICENCE.mediatek package/
+          cp "$OUT/mt7921u.pdb" package/
+          for f in mt7921u.sys mt7921u.inf mt7921u.cat mt7921u.cer $(awk '/WIFI/ { print $2 }' firmware/SHA256SUMS); do
+            test -s "package/$f" || { echo "::error::$f is missing"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mt7921u-${{ matrix.platform }}-${{ inputs.configuration }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Windows accepts the package into its driver store. No adapter is present, so the driver does not start.
+  stage:
+    needs: package
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mt7921u-x64-${{ inputs.configuration }}
+          path: package
+      - name: Add the package to the driver store
+        run: |
+          foreach ($f in 'mt7921u.sys', 'mt7921u.cat') {
+            $s = Get-AuthenticodeSignature "package\$f"
+            "$f signed by $($s.SignerCertificate.Subject)"
+            if (-not $s.SignerCertificate) { throw "$f is not signed" }
+          }
+          foreach ($store in 'Root', 'TrustedPublisher') {
+            Import-Certificate package\mt7921u.cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+          }
+          pnputil /add-driver package\mt7921u.inf
+          if ($LASTEXITCODE) { throw "pnputil: $LASTEXITCODE" }
+          $dir = Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Directory -Filter 'mt7921u.inf_*'
+          $names = (Get-ChildItem $dir.FullName).Name
+          $names
+          if (@($names -like 'WIFI_*.bin').Count -ne 4 -or $names -notcontains 'mt7921u.sys') { throw 'files are missing in the driver store' }

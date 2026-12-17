@@ -18,3 +18,4 @@ x64/
 .DS_Store
 # MediaTek firmware has its own licence: fetch it, do not commit it
 firmware/*.bin
+firmware/LICENCE.mediatek
