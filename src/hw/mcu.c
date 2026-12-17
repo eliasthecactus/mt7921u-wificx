@@ -417,29 +417,6 @@ mt_status_t mt7921u_mcu_build_mac_enable_cmd(
     );
 }
 
-mt_status_t mt7921u_mcu_build_radio_led_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    uint8_t ctrl_id,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-)
-{
-    uint8_t body[4] = { ctrl_id, 0u, 0u, 0u };
-    return mt7921u_mcu_build_usb_cmd(
-        seq_gen,
-        MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_ID_RADIO_ON_OFF_CTRL),
-        body,
-        sizeof(body),
-        out_buf,
-        out_cap,
-        out_len,
-        out_seq,
-        NULL
-    );
-}
-
 mt_status_t mt7921u_mcu_build_ps_profile_cmd(
     mt7921u_mcu_seq_t *seq_gen,
     uint8_t bss_idx,
@@ -559,7 +536,7 @@ mt_status_t mt7921u_mcu_build_channel_domain_cmd(
 
     body[0] = profile->alpha2[0];
     body[1] = profile->alpha2[1];
-    body[4] = 0u; /* bw_2g: 20/40 MHz */
+    body[4] = 0u; /* bw_2g: 20/40 MHz, codes 3 below: 20/40/80/160 MHz */
     body[5] = 3u; /* bw_5g: 20/40/80/160 MHz */
     body[6] = 3u; /* bw_6g: 20/40/80/160 MHz */
 
@@ -621,7 +598,8 @@ uint32_t mt7921u_wdi_filter_to_fif(uint32_t wdi_pkt_filter)
 {
     uint32_t fif = MT7921_FILTER_ENABLE;
 
-    if ((wdi_pkt_filter & (MT_WDI_PKT_FILTER_PROMISCUOUS | MT_WDI_PKT_FILTER_80211_RAW_MGMT)) != 0u) {
+    /* NDIS promiscuous mode on a station covers its own BSS only, which needs no extra filter. */
+    if ((wdi_pkt_filter & MT_WDI_PKT_FILTER_80211_RAW_MGMT) != 0u) {
         fif |= MT7921_FILTER_OTHER_BSS;
     }
     if ((wdi_pkt_filter & MT_WDI_PKT_FILTER_80211_RAW_DATA) != 0u) {
@@ -719,7 +697,7 @@ mt_status_t mt7921u_mcu_build_hw_scan_cmd(
     }
 
     uint32_t n_ssids = 0u;
-    for (uint32_t i = 0u; i < scan_req->num_ssids && i < MT_SCAN_MAX_SSIDS; i++) {
+    for (uint32_t i = 0u; i < scan_req->num_ssids && i < MT_SCAN_MAX_SSIDS && scan_req->active_scan; i++) {
         uint8_t slen = scan_req->ssids[i].len;
         if (slen == 0u || slen > MT_IEEE80211_MAX_SSID_LEN) {
             continue;
@@ -728,46 +706,42 @@ mt_status_t mt7921u_mcu_build_hw_scan_cmd(
         memcpy(req.ssids[n_ssids].ssid, scan_req->ssids[i].ssid, slen);
         n_ssids++;
     }
-
-    if (n_ssids > 0u) {
-        req.ssid_type = (uint8_t)MT_BIT(2);
-        req.ssid_type_ext = (uint8_t)MT_BIT(0);
-        req.ssids_num = (uint8_t)n_ssids;
-    } else {
-        req.ssid_type = (uint8_t)MT_BIT(0); /* Wildcard SSID */
-        req.ssid_type_ext = 0u;
-        req.ssids_num = 0u;
+    req.ssids_num = (uint8_t)n_ssids;
+    req.ssid_type = (n_ssids > 0u) ? (uint8_t)MT_BIT(2) : (uint8_t)MT_BIT(0);
+    req.ssid_type_ext = (n_ssids > 0u) ? (uint8_t)MT_BIT(0) : 0u;
+    if (n_ssids > 0u && scan_req->wildcard_ssid) {
+        req.ssid_type |= (uint8_t)MT_BIT(0);
     }
 
-    uint16_t dwell = scan_req->active_scan ? scan_req->active_dwell_ms : scan_req->passive_dwell_ms;
-    mt_put_le16(req.channel_dwell_time_le, dwell);
-    mt_put_le16(req.channel_min_dwell_time_le, dwell);
-
-    if (scan_req->num_channels == 0u || scan_req->num_channels > MT_SCAN_MAX_CHANNELS) {
-        req.channel_type = 0u; /* Full channel domain */
-        req.channels_num = 0u;
-        req.ext_channels_num = 0u;
+    if (scan_req->has_bssid) {
+        memcpy(req.bssid, scan_req->bssid, 6u);
     } else {
-        req.channel_type = 4u; /* Explicit channel list */
-        req.channels_num = (scan_req->num_channels > 32u) ? 32u : (uint8_t)scan_req->num_channels;
-        req.ext_channels_num = (scan_req->num_channels > 32u)
-            ? (uint8_t)(scan_req->num_channels - 32u)
-            : 0u;
+        memset(req.bssid, 0xff, 6u);
+    }
 
+    /*
+     * The dwell times stay 0: the firmware then picks its own for active and passive channels.
+     * One explicit value would apply to both kinds, and the OS values are only hints.
+     */
+
+    if (scan_req->num_channels == 0u || scan_req->num_channels > MT_ARRAY_SIZE(req.channels) + MT_ARRAY_SIZE(req.ext_channels)) {
+        req.channel_type = 0u; /* every channel of the programmed channel domain */
+    } else {
+        req.channel_type = 4u; /* explicit channel list */
+        req.channels_num = (scan_req->num_channels > 32u) ? 32u : (uint8_t)scan_req->num_channels;
+        req.ext_channels_num = (uint8_t)(scan_req->num_channels - req.channels_num);
         for (uint32_t i = 0u; i < scan_req->num_channels; i++) {
-            mt7921u_scan_channel_raw_t *dst = (i < 32u)
-                ? &req.channels[i]
-                : &req.ext_channels[i - 32u];
+            mt7921u_scan_channel_raw_t *dst = (i < 32u) ? &req.channels[i] : &req.ext_channels[i - 32u];
             dst->band = band_to_connac_scan_band(scan_req->channels[i].band);
             dst->channel_num = scan_req->channels[i].channel_num;
         }
     }
 
-    uint32_t total_timeout = (uint32_t)dwell * ((scan_req->num_channels > 0u) ? scan_req->num_channels : 32u);
-    if (total_timeout > 0xffffu) {
-        total_timeout = 0xffffu;
+    /* Extra probe request elements; the firmware adds SSID, rates and DS parameter itself. */
+    if (scan_req->active_scan && scan_req->ies_len > 0u && scan_req->ies_len <= sizeof(req.ies)) {
+        memcpy(req.ies, scan_req->ies, scan_req->ies_len);
+        mt_put_le16(req.ies_len_le, scan_req->ies_len);
     }
-    mt_put_le16(req.timeout_value_le, (uint16_t)total_timeout);
 
     return mt7921u_mcu_build_usb_cmd(
         seq_gen,
@@ -829,6 +803,7 @@ mt_status_t mt7921u_mcu_parse_scan_done_event(
 mt_status_t mt7921u_mcu_build_channel_switch_cmd(
     mt7921u_mcu_seq_t *seq_gen,
     const mt7921u_chan_switch_params_t *params,
+    bool set_rx_path,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
@@ -839,14 +814,17 @@ mt_status_t mt7921u_mcu_build_channel_switch_cmd(
         return MT_ERR_INVALID_ARG;
     }
 
-    /* Exact 76-byte body matching mt7921_mcu_set_chan_info */
+    /*
+     * Both commands share one layout. rx_streams is a mask for SET_RX_PATH but a count for
+     * CHANNEL_SWITCH. 19 fixed bytes are followed by 57 reserved ones.
+     */
     uint8_t body[76];
     memset(body, 0, sizeof(body));
     body[0] = params->control_ch;
     body[1] = params->center_ch;
     body[2] = params->bw;
     body[3] = params->tx_streams;
-    body[4] = params->rx_streams;
+    body[4] = set_rx_path ? (uint8_t)((1u << params->rx_streams) - 1u) : params->rx_streams;
     body[5] = params->switch_reason;
     body[6] = params->band_idx;
     body[7] = 0u; /* center_ch2 */
@@ -854,7 +832,7 @@ mt_status_t mt7921u_mcu_build_channel_switch_cmd(
 
     return mt7921u_mcu_build_usb_cmd(
         seq_gen,
-        MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_CHANNEL_SWITCH),
+        set_rx_path ? MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_SET_RX_PATH) : MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_CHANNEL_SWITCH),
         body,
         sizeof(body),
         out_buf,
@@ -866,303 +844,6 @@ mt_status_t mt7921u_mcu_build_channel_switch_cmd(
 }
 
 MT7921U_PACKED_BEGIN
-
-typedef struct mt7921u_bss_basic_tlv_raw {
-    uint8_t tag_le[2];
-    uint8_t len_le[2];
-    uint8_t active;
-    uint8_t omac_idx;
-    uint8_t hw_bss_idx;
-    uint8_t band_idx;
-    uint8_t conn_type_le[4];
-    uint8_t conn_state;
-    uint8_t wmm_idx;
-    uint8_t bssid[6];
-    uint8_t bmc_tx_wlan_idx_le[2];
-    uint8_t bcn_interval_le[2];
-    uint8_t dtim_period;
-    uint8_t phymode;
-    uint8_t sta_idx_le[2];
-    uint8_t nonht_basic_phy_le[2];
-    uint8_t phymode_ext;
-    uint8_t link_idx;
-} mt7921u_bss_basic_tlv_raw_t;
-
-typedef struct mt7921u_bss_qos_tlv_raw {
-    uint8_t tag_le[2];
-    uint8_t len_le[2];
-    uint8_t qos;
-    uint8_t pad[3];
-} mt7921u_bss_qos_tlv_raw_t;
-
-typedef struct mt7921u_sta_req_hdr_raw {
-    uint8_t bss_idx;
-    uint8_t wlan_idx_lo;
-    uint8_t tlv_num_le[2];
-    uint8_t is_tlv_append;
-    uint8_t muar_idx;
-    uint8_t wlan_idx_hi;
-    uint8_t rsv;
-} mt7921u_sta_req_hdr_raw_t;
-
-typedef struct mt7921u_sta_rec_basic_raw {
-    uint8_t tag_le[2];
-    uint8_t len_le[2];
-    uint8_t conn_type_le[4];
-    uint8_t conn_state;
-    uint8_t qos;
-    uint8_t aid_le[2];
-    uint8_t peer_addr[6];
-    uint8_t extra_info_le[2];
-} mt7921u_sta_rec_basic_raw_t;
-
-typedef struct mt7921u_sta_rec_state_raw {
-    uint8_t tag_le[2];
-    uint8_t len_le[2];
-    uint8_t flags_le[4];
-    uint8_t state;
-    uint8_t vht_opmode;
-    uint8_t action;
-    uint8_t rsv;
-} mt7921u_sta_rec_state_raw_t;
-
-typedef struct mt7921u_sec_key_raw {
-    uint8_t cipher_id;
-    uint8_t cipher_len;
-    uint8_t key_id;
-    uint8_t key_len;
-    uint8_t key[32];
-} mt7921u_sec_key_raw_t;
-
-typedef struct mt7921u_sta_rec_sec_raw {
-    uint8_t tag_le[2];
-    uint8_t len_le[2];
-    uint8_t add;
-    uint8_t n_cipher;
-    uint8_t rsv[2];
-    mt7921u_sec_key_raw_t key[2];
-} mt7921u_sta_rec_sec_raw_t;
-
-MT7921U_PACKED_END
-
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_bss_basic_tlv_raw_t) == 32, "bss_basic_tlv must be 32 bytes");
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_bss_qos_tlv_raw_t) == 8, "bss_qos_tlv must be 8 bytes");
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_sta_req_hdr_raw_t) == 8, "sta_req_hdr must be 8 bytes");
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_sta_rec_basic_raw_t) == 20, "sta_rec_basic must be 20 bytes");
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_sta_rec_state_raw_t) == 12, "sta_rec_state must be 12 bytes");
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_sec_key_raw_t) == 36, "sec_key must be 36 bytes");
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_sta_rec_sec_raw_t) == 80, "sta_rec_sec must be 80 bytes");
-
-mt_status_t mt7921u_mcu_build_uni_bss_info_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    const mt7921u_uni_bss_params_t *params,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-)
-{
-    if (params == NULL || out_buf == NULL || out_len == NULL) {
-        return MT_ERR_INVALID_ARG;
-    }
-
-    uint8_t body[4u + sizeof(mt7921u_bss_basic_tlv_raw_t) + sizeof(mt7921u_bss_qos_tlv_raw_t)];
-    memset(body, 0, sizeof(body));
-    body[0] = params->bss_idx;
-
-    mt7921u_bss_basic_tlv_raw_t *basic = (mt7921u_bss_basic_tlv_raw_t *)(body + 4u);
-    mt_put_le16(basic->tag_le, (uint16_t)MT_UNI_BSS_INFO_BASIC);
-    mt_put_le16(basic->len_le, (uint16_t)sizeof(*basic));
-    basic->active = params->active ? 1u : 0u;
-    basic->omac_idx = params->omac_idx;
-    basic->hw_bss_idx = params->omac_idx;
-    basic->band_idx = params->band_idx;
-    mt_put_le32(basic->conn_type_le, MT_CONNECTION_INFRA_STA);
-    basic->conn_state = params->conn_state;
-    basic->wmm_idx = params->wmm_idx;
-    memcpy(basic->bssid, params->bssid, 6u);
-    mt_put_le16(basic->bmc_tx_wlan_idx_le, params->bmc_wlan_idx);
-    mt_put_le16(basic->bcn_interval_le, params->beacon_interval_tu);
-    basic->dtim_period = (params->dtim_period > 0u) ? params->dtim_period : 1u;
-    basic->phymode = params->phymode;
-    mt_put_le16(basic->sta_idx_le, params->sta_wlan_idx);
-    mt_put_le16(basic->nonht_basic_phy_le, (params->band_idx == 0u) ? 0x03u : 0x01u);
-    basic->phymode_ext = params->phymode_ext;
-    basic->link_idx = 0u;
-
-    mt7921u_bss_qos_tlv_raw_t *qos = (mt7921u_bss_qos_tlv_raw_t *)(body + 4u + sizeof(*basic));
-    mt_put_le16(qos->tag_le, (uint16_t)MT_UNI_BSS_INFO_QBSS);
-    mt_put_le16(qos->len_le, (uint16_t)sizeof(*qos));
-    qos->qos = params->qos_enabled ? 1u : 0u;
-
-    return mt7921u_mcu_build_usb_cmd(
-        seq_gen,
-        MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_BSS_INFO_UPDATE),
-        body,
-        sizeof(body),
-        out_buf,
-        out_cap,
-        out_len,
-        out_seq,
-        NULL
-    );
-}
-
-mt_status_t mt7921u_mcu_build_uni_sta_rec_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    const mt7921u_uni_sta_params_t *params,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-)
-{
-    if (params == NULL || out_buf == NULL || out_len == NULL) {
-        return MT_ERR_INVALID_ARG;
-    }
-
-    uint8_t body[sizeof(mt7921u_sta_req_hdr_raw_t) +
-                 sizeof(mt7921u_sta_rec_basic_raw_t) +
-                 sizeof(mt7921u_sta_rec_state_raw_t)];
-    memset(body, 0, sizeof(body));
-
-    mt7921u_sta_req_hdr_raw_t *hdr = (mt7921u_sta_req_hdr_raw_t *)body;
-    hdr->bss_idx = params->bss_idx;
-    hdr->wlan_idx_lo = (uint8_t)(params->wlan_idx & 0xffu);
-    hdr->wlan_idx_hi = (uint8_t)((params->wlan_idx >> 8u) & 0x07u);
-    mt_put_le16(hdr->tlv_num_le, 2u);
-    hdr->is_tlv_append = 1u;
-
-    mt7921u_sta_rec_basic_raw_t *basic =
-        (mt7921u_sta_rec_basic_raw_t *)(body + sizeof(*hdr));
-    mt_put_le16(basic->tag_le, (uint16_t)MT_STA_REC_BASIC);
-    mt_put_le16(basic->len_le, (uint16_t)sizeof(*basic));
-    mt_put_le32(basic->conn_type_le, MT_CONNECTION_INFRA_STA);
-    basic->conn_state = params->enable ? params->conn_state : (uint8_t)MT_CONN_STATE_DISCONNECT;
-    basic->qos = params->qos_enabled ? 1u : 0u;
-    mt_put_le16(basic->aid_le, params->aid);
-    memcpy(basic->peer_addr, params->peer_addr, 6u);
-    uint16_t extra = (uint16_t)MT_BIT(0); /* EXTRA_INFO_VER */
-    if (params->is_new) {
-        extra |= (uint16_t)MT_BIT(1); /* EXTRA_INFO_NEW */
-    }
-    mt_put_le16(basic->extra_info_le, extra);
-
-    mt7921u_sta_rec_state_raw_t *st =
-        (mt7921u_sta_rec_state_raw_t *)(body + sizeof(*hdr) + sizeof(*basic));
-    mt_put_le16(st->tag_le, (uint16_t)MT_STA_REC_STATE);
-    mt_put_le16(st->len_le, (uint16_t)sizeof(*st));
-    st->state = params->enable ? 2u : 0u; /* STA_STATE_ASSOC vs NONE */
-
-    return mt7921u_mcu_build_usb_cmd(
-        seq_gen,
-        MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_STA_REC_UPDATE),
-        body,
-        sizeof(body),
-        out_buf,
-        out_cap,
-        out_len,
-        out_seq,
-        NULL
-    );
-}
-
-mt_status_t mt7921u_mcu_build_uni_sta_key_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    uint8_t bss_idx,
-    uint16_t wlan_idx,
-    const mt7921u_cipher_key_params_t *key_params,
-    const uint8_t *cached_gtk_16,
-    uint8_t cached_gtk_id,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-)
-{
-    if (key_params == NULL || out_buf == NULL || out_len == NULL) {
-        return MT_ERR_INVALID_ARG;
-    }
-    if (key_params->is_install && (key_params->key_len == 0u || key_params->key_len > 32u)) {
-        return MT_ERR_INVALID_ARG;
-    }
-
-    uint8_t body[sizeof(mt7921u_sta_req_hdr_raw_t) + sizeof(mt7921u_sta_rec_sec_raw_t)];
-    memset(body, 0, sizeof(body));
-
-    mt7921u_sta_req_hdr_raw_t *hdr = (mt7921u_sta_req_hdr_raw_t *)body;
-    hdr->bss_idx = bss_idx;
-    hdr->wlan_idx_lo = (uint8_t)(wlan_idx & 0xffu);
-    hdr->wlan_idx_hi = (uint8_t)((wlan_idx >> 8u) & 0x07u);
-    mt_put_le16(hdr->tlv_num_le, 1u);
-    hdr->is_tlv_append = 1u;
-
-    mt7921u_sta_rec_sec_raw_t *sec = (mt7921u_sta_rec_sec_raw_t *)(body + sizeof(*hdr));
-    mt_put_le16(sec->tag_le, (uint16_t)MT_STA_REC_KEY_V2);
-    mt_put_le16(sec->len_le, (uint16_t)sizeof(*sec));
-    /* In Connac2 STA_REC_KEY_V2: add=0 installs key, add=1 deletes key (matches Linux SET_KEY=0 / DISABLE_KEY=1) */
-    sec->add = key_params->is_install ? 0u : 1u;
-
-    if (key_params->is_install) {
-        if (key_params->cipher_id == MT_MCU_CIPHER_NONE) {
-            return MT_ERR_UNSUPPORTED;
-        }
-
-        if (key_params->cipher_id == MT_MCU_CIPHER_BIP_CMAC_128 && cached_gtk_16 != NULL) {
-            /* MT7921 requires paired GTK in slot 0 + BIP-CMAC-128 in slot 1 */
-            sec->key[0].cipher_id = (uint8_t)MT_MCU_CIPHER_AES_CCMP;
-            sec->key[0].cipher_len = (uint8_t)sizeof(mt7921u_sec_key_raw_t);
-            sec->key[0].key_id = cached_gtk_id;
-            sec->key[0].key_len = 16u;
-            memcpy(sec->key[0].key, cached_gtk_16, 16u);
-
-            sec->key[1].cipher_id = (uint8_t)MT_MCU_CIPHER_BIP_CMAC_128;
-            sec->key[1].cipher_len = (uint8_t)sizeof(mt7921u_sec_key_raw_t);
-            sec->key[1].key_id = key_params->key_id;
-            sec->key[1].key_len = 16u;
-            memcpy(sec->key[1].key, key_params->key, 16u);
-            sec->n_cipher = 2u;
-        } else {
-            sec->key[0].cipher_id = key_params->cipher_id;
-            sec->key[0].cipher_len = (uint8_t)sizeof(mt7921u_sec_key_raw_t);
-            sec->key[0].key_id = key_params->key_id;
-            sec->key[0].key_len = key_params->key_len;
-            memcpy(sec->key[0].key, key_params->key, key_params->key_len);
-
-            if (key_params->cipher_id == MT_MCU_CIPHER_TKIP && key_params->key_len == 32u) {
-                /* Connac2 swaps TKIP TX/RX MIC halves */
-                memcpy(sec->key[0].key + 16u, key_params->key + 24u, 8u);
-                memcpy(sec->key[0].key + 24u, key_params->key + 16u, 8u);
-            }
-            sec->n_cipher = 1u;
-        }
-    }
-
-    return mt7921u_mcu_build_usb_cmd(
-        seq_gen,
-        MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_STA_REC_UPDATE),
-        body,
-        sizeof(body),
-        out_buf,
-        out_cap,
-        out_len,
-        out_seq,
-        NULL
-    );
-}
-
-MT7921U_PACKED_BEGIN
-
-typedef struct mt7921u_sta_rec_ba_raw {
-    uint8_t tag_le[2];
-    uint8_t len_le[2];
-    uint8_t tid;
-    uint8_t ba_type;
-    uint8_t amsdu;
-    uint8_t ba_en;
-    uint8_t ssn_le[2];
-    uint8_t winsize_le[2];
-} mt7921u_sta_rec_ba_raw_t;
 
 typedef struct mt7921u_hif_ctrl_raw {
     uint8_t hif_type;
@@ -1175,61 +856,7 @@ typedef struct mt7921u_hif_ctrl_raw {
 
 MT7921U_PACKED_END
 
-MT7921U_STATIC_ASSERT(sizeof(mt7921u_sta_rec_ba_raw_t) == 12, "sta_rec_ba must be 12 bytes");
 MT7921U_STATIC_ASSERT(sizeof(mt7921u_hif_ctrl_raw_t) == 16, "hif_ctrl must be 16 bytes");
-
-mt_status_t mt7921u_mcu_build_uni_sta_ba_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    uint8_t bss_idx,
-    uint16_t wlan_idx,
-    uint8_t tid,
-    bool is_tx_originator,
-    bool enable,
-    bool amsdu,
-    uint16_t ssn,
-    uint16_t win_size,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-)
-{
-    if (out_buf == NULL || out_len == NULL) {
-        return MT_ERR_INVALID_ARG;
-    }
-
-    uint8_t body[sizeof(mt7921u_sta_req_hdr_raw_t) + sizeof(mt7921u_sta_rec_ba_raw_t)];
-    memset(body, 0, sizeof(body));
-
-    mt7921u_sta_req_hdr_raw_t *hdr = (mt7921u_sta_req_hdr_raw_t *)body;
-    hdr->bss_idx = bss_idx;
-    hdr->wlan_idx_lo = (uint8_t)(wlan_idx & 0xffu);
-    hdr->wlan_idx_hi = (uint8_t)((wlan_idx >> 8u) & 0x07u);
-    mt_put_le16(hdr->tlv_num_le, 1u);
-    hdr->is_tlv_append = 1u;
-
-    mt7921u_sta_rec_ba_raw_t *ba = (mt7921u_sta_rec_ba_raw_t *)(body + sizeof(*hdr));
-    mt_put_le16(ba->tag_le, (uint16_t)MT_STA_REC_BA);
-    mt_put_le16(ba->len_le, (uint16_t)sizeof(*ba));
-    ba->tid = (uint8_t)(tid & 0x07u);
-    ba->ba_type = is_tx_originator ? (uint8_t)MT_BA_TYPE_ORIGINATOR : (uint8_t)MT_BA_TYPE_RECIPIENT;
-    ba->amsdu = amsdu ? 1u : 0u;
-    ba->ba_en = enable ? 1u : 0u;
-    mt_put_le16(ba->ssn_le, ssn);
-    mt_put_le16(ba->winsize_le, win_size);
-
-    return mt7921u_mcu_build_usb_cmd(
-        seq_gen,
-        MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_STA_REC_UPDATE),
-        body,
-        sizeof(body),
-        out_buf,
-        out_cap,
-        out_len,
-        out_seq,
-        NULL
-    );
-}
 
 mt_status_t mt7921u_mcu_build_hif_suspend_cmd(
     mt7921u_mcu_seq_t *seq_gen,
@@ -1262,4 +889,90 @@ mt_status_t mt7921u_mcu_build_hif_suspend_cmd(
         out_seq,
         NULL
     );
+}
+
+mt_status_t mt7921u_mcu_check_response(uint32_t cmd, const uint8_t *payload, size_t payload_len)
+{
+    if ((cmd & MT_MCU_CMD_FIELD_UNI) == 0u || payload == NULL) {
+        return MT_OK;
+    }
+    /* Unified commands answer with { u8 cid, u8 pad[3], le32 status }. */
+    if (payload_len < 8u) {
+        return MT_OK;
+    }
+    if (payload[0] != (uint8_t)mt_field_get(MT_MCU_CMD_FIELD_ID, cmd)) {
+        return MT_ERR_SEQ_MISMATCH;
+    }
+    return (mt_get_le32(payload + 4u) == 0u) ? MT_OK : MT_ERR_FW_REJECTED;
+}
+
+bool mt7921u_mcu_is_unsolicited(const mt7921u_mcu_resp_view_t *view)
+{
+    if (view == NULL || view->seq == 0u || (view->option & MT_MCU_OPTION_UNSOLICITED) != 0u) {
+        return true;
+    }
+    switch (view->eid) {
+    case MT_MCU_EVENT_LP_INFO:
+    case MT_MCU_EVENT_SCAN_DONE:
+    case MT_MCU_EVENT_TX_DONE:
+    case MT_MCU_EVENT_BSS_BEACON_LOSS:
+    case MT_MCU_EVENT_SCHED_SCAN_DONE:
+    case MT_MCU_EVENT_DBG_MSG:
+    case MT_MCU_EVENT_RSSI_NOTIFY:
+    case MT_MCU_EVENT_COREDUMP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+mt_status_t mt7921u_mcu_build_edca_cmd(
+    mt7921u_mcu_seq_t *seq_gen,
+    uint8_t bss_idx,
+    uint8_t wmm_idx,
+    bool qos,
+    const mt_wmm_ac_t *wmm,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_seq
+)
+{
+    if (wmm == NULL) {
+        return MT_ERR_INVALID_ARG;
+    }
+    /* Four 10-byte records in ACI order (BE, BK, VI, VO), then bss_idx, qos, wmm_idx, pad. */
+    uint8_t body[44];
+    memset(body, 0, sizeof(body));
+    for (size_t i = 0u; i < 4u; i++) {
+        uint8_t *e = body + (i * 10u);
+        mt_put_le16(e + 0u, (uint16_t)((1u << wmm[i].ecw_min) - 1u));
+        mt_put_le16(e + 2u, (uint16_t)((1u << wmm[i].ecw_max) - 1u));
+        mt_put_le16(e + 4u, wmm[i].txop_32us);
+        mt_put_le16(e + 6u, wmm[i].aifsn);
+    }
+    body[40] = bss_idx;
+    body[41] = qos ? 1u : 0u;
+    body[42] = wmm_idx;
+    return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_EDCA_PARMS), body, sizeof(body),
+                                     out_buf, out_cap, out_len, out_seq, NULL);
+}
+
+mt_status_t mt7921u_mcu_build_rts_threshold_cmd(
+    mt7921u_mcu_seq_t *seq_gen,
+    uint32_t len_threshold,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_seq
+)
+{
+    /* prot_idx 1 = RTS, band 0, then the length and packet thresholds */
+    uint8_t body[12];
+    memset(body, 0, sizeof(body));
+    body[0] = 1u;
+    mt_put_le32(body + 4u, len_threshold);
+    mt_put_le32(body + 8u, 2u);
+    return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_PROTECT_CTRL), body, sizeof(body),
+                                     out_buf, out_cap, out_len, out_seq, NULL);
 }

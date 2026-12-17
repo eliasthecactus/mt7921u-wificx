@@ -13,9 +13,10 @@
 #define MT_IEEE80211_MGMT_HDR_LEN        24u
 #define MT_IEEE80211_BEACON_FIXED_LEN    12u
 #define MT_SCAN_MAX_SSIDS                4u
-#define MT_SCAN_MAX_CHANNELS             64u
+#define MT_SCAN_MAX_IES                  600u
+#define MT_SCAN_MAX_CHANNELS             128u
 #define MT_BSS_CACHE_MAX_ENTRIES         64u
-#define MT_BSS_MAX_RAW_BODY_LEN          768u
+#define MT_BSS_MAX_RAW_BODY_LEN          2304u /* largest MMPDU */
 
 /* 802.11 Frame Control bits */
 #define MT_IEEE80211_FTYPE_MGMT          0u
@@ -55,6 +56,12 @@ typedef struct mt7921u_scan_req_params {
     mt_scan_channel_t channels[MT_SCAN_MAX_CHANNELS];
     bool use_random_mac;
     uint8_t random_mac[6];
+    bool has_bssid;
+    uint8_t bssid[6];
+    bool wildcard_ssid;      /* the OS also asked for a broadcast probe */
+    uint16_t ies_len;
+    uint8_t ies[MT_SCAN_MAX_IES]; /* extra probe request elements */
+    uint32_t max_scan_ms;    /* OS hint for the whole scan, 0 = none */
 } mt7921u_scan_req_params_t;
 
 typedef struct mt7921u_parsed_bss {
@@ -74,6 +81,7 @@ typedef struct mt7921u_parsed_bss {
     bool has_ht;
     bool has_vht;
     bool has_he;
+    uint64_t host_time_100ns; /* system time of reception, 0 = not recorded */
     uint16_t raw_body_len;
     uint8_t raw_body[MT_BSS_MAX_RAW_BODY_LEN];
 } mt7921u_parsed_bss_t;

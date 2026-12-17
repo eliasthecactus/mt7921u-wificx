@@ -126,6 +126,29 @@ Mt7921uLoadFileFromDisk(
     return STATUS_SUCCESS;
 }
 
+/* Load one of the firmware files named in the device table. */
+static NTSTATUS
+Mt7921uLoadFirmwareFile(
+    _In_ PCSTR FileName,
+    _Outptr_result_bytebuffer_(*OutSize) uint8_t **OutData,
+    _Out_ size_t *OutSize
+)
+{
+    WCHAR path[128];
+    NTSTATUS status;
+
+    *OutData = NULL;
+    *OutSize = 0;
+    status = RtlStringCchPrintfW(path, MT_ARRAY_SIZE(path), L"%ws%hs", MT7921U_FW_DIR_PREFIX, FileName);
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uLoadFileFromDisk(path, OutData, OutSize);
+    }
+    if (!NT_SUCCESS(status)) {
+        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot load firmware file %s: 0x%08X\n", FileName, status);
+    }
+    return status;
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Mt7921uWfsysReset(
@@ -329,10 +352,95 @@ Mt7921uStreamFwRegion(
     return status;
 }
 
-_Use_decl_annotations_
-NTSTATUS
+/* Announce one region and stream it. */
+static NTSTATUS
+Mt7921uDownloadRegion(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ const uint8_t *Image,
+    _In_ const mt7921u_fw_dl_region_t *Region
+)
+{
+    uint8_t req[12];
+    mt_put_le32(req + 0, Region->target_addr);
+    mt_put_le32(req + 4, Region->data_len);
+    mt_put_le32(req + 8, Region->dl_mode);
+
+    const uint32_t cmd = Region->use_patch_start_cmd
+        ? MT_MCU_CMD(MT_MCU_CMD_PATCH_START_REQ)
+        : MT_MCU_CMD(MT_MCU_CMD_TARGET_ADDRESS_LEN_REQ);
+    NTSTATUS status = Mt7921uUsbSendMcuCmdSync(DevCtx, cmd, req, sizeof(req), TRUE, NULL, 0, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    return Mt7921uStreamFwRegion(DevCtx, Image + Region->data_offset, Region->data_len);
+}
+
+/* Take or release the semaphore that guards the ROM patch area. */
+static NTSTATUS
+Mt7921uPatchSemaphore(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ uint32_t Operation,
+    _Out_ uint8_t *Result
+)
+{
+    uint8_t req[4];
+    uint8_t resp[64];
+    size_t respLen = 0;
+    mt7921u_mcu_resp_view_t view;
+    const uint32_t cmd = MT_MCU_CMD(MT_MCU_CMD_PATCH_SEM_CONTROL);
+
+    *Result = MT_PATCH_NOT_DL_SEM_FAIL;
+    mt_put_le32(req, Operation);
+    NTSTATUS status = Mt7921uUsbSendMcuCmdSync(DevCtx, cmd, req, sizeof(req), TRUE, resp, sizeof(resp), &respLen);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (mt7921u_mcu_parse_rxd(cmd, resp, respLen, 0, &view) != MT_OK || view.payload_len < 1u) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    *Result = view.payload[0];
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+Mt7921uDownloadPatch(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ const uint8_t *Image,
+    _In_ const mt7921u_patch_image_t *Patch
+)
+{
+    uint8_t sem;
+    NTSTATUS status = Mt7921uPatchSemaphore(DevCtx, MT_PATCH_SEM_GET, &sem);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (sem == MT_PATCH_IS_DL) {
+        return STATUS_SUCCESS; /* already in place */
+    }
+    if (sem != MT_PATCH_NOT_DL_SEM_SUCCESS) {
+        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Patch semaphore not granted (%u)\n", sem);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    for (uint32_t i = 0; i < Patch->region_count && NT_SUCCESS(status); i++) {
+        status = Mt7921uDownloadRegion(DevCtx, Image, &Patch->regions[i]);
+    }
+    if (NT_SUCCESS(status)) {
+        const uint8_t finishReq[4] = { 0, 0, 0, 0 };
+        status = Mt7921uUsbSendMcuCmdSync(
+            DevCtx, MT_MCU_CMD(MT_MCU_CMD_PATCH_FINISH_REQ), finishReq, sizeof(finishReq), TRUE, NULL, 0, NULL);
+    }
+
+    NTSTATUS relStatus = Mt7921uPatchSemaphore(DevCtx, MT_PATCH_SEM_RELEASE, &sem);
+    if (NT_SUCCESS(relStatus) && sem != MT_PATCH_REL_SEM_SUCCESS) {
+        relStatus = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return NT_SUCCESS(status) ? relStatus : status;
+}
+
+static NTSTATUS
 Mt7921uLoadFirmwareAndBoot(
-    PMT7921U_DEVICE_CONTEXT DevCtx
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
     uint8_t *patchRaw = NULL;
@@ -341,32 +449,14 @@ Mt7921uLoadFirmwareAndBoot(
     size_t ramLen = 0;
     mt7921u_patch_image_t patchImg;
     mt7921u_ram_fw_image_t ramImg;
-    uint8_t respBuf[256];
-    size_t respLen = 0;
     NTSTATUS status;
 
-    /* Load ROM patch & RAM firmware images from disk */
-    status = Mt7921uLoadFileFromDisk(
-        MT7921U_FW_DIR_PREFIX L"WIFI_MT7961_patch_mcu_1_2_hdr.bin",
-        &patchRaw,
-        &patchLen
-    );
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: Missing ROM patch binary (0x%08X)\n", status));
-        return status;
+    status = Mt7921uLoadFirmwareFile(DevCtx->DeviceInfo->patch_filename, &patchRaw, &patchLen);
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uLoadFirmwareFile(DevCtx->DeviceInfo->ram_filename, &ramRaw, &ramLen);
     }
-
-    status = Mt7921uLoadFileFromDisk(
-        MT7921U_FW_DIR_PREFIX L"WIFI_RAM_CODE_MT7961_1.bin",
-        &ramRaw,
-        &ramLen
-    );
     if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(patchRaw, MT7921U_POOL_TAG);
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: Missing RAM firmware binary (0x%08X)\n", status));
-        return status;
+        goto cleanup;
     }
 
     if (mt7921u_patch_parse(patchRaw, patchLen, &patchImg) != MT_OK ||
@@ -375,274 +465,162 @@ Mt7921uLoadFirmwareAndBoot(
         goto cleanup;
     }
 
-    (void)Mt7921uUsbRmwReg32(DevCtx, MT_UDMA_TX_QSEL, 0, MT_FW_DL_EN);
-
-    /* 1. Acquire patch semaphore */
-    uint8_t semReq[4];
-    mt_put_le32(semReq, MT_PATCH_SEM_GET);
-    status = Mt7921uUsbSendMcuCmdSync(
-        DevCtx,
-        MT_MCU_CMD(MT_MCU_CMD_PATCH_SEM_CONTROL),
-        semReq,
-        sizeof(semReq),
-        TRUE,
-        respBuf,
-        sizeof(respBuf),
-        &respLen
-    );
-    if (!NT_SUCCESS(status)) {
-        goto cleanup_dl;
+    status = Mt7921uUsbRmwReg32(DevCtx, MT_UDMA_TX_QSEL, 0, MT_FW_DL_EN);
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uDownloadPatch(DevCtx, patchRaw, &patchImg);
     }
-
-    mt7921u_mcu_resp_view_t semView;
-    if (mt7921u_mcu_parse_rxd(MT_MCU_CMD(MT_MCU_CMD_PATCH_SEM_CONTROL), respBuf, respLen, 0, &semView) == MT_OK &&
-        semView.payload_len >= 1u &&
-        semView.payload[0] == MT_PATCH_NOT_DL_SEM_SUCCESS) {
-        /* 2. Upload ROM patch regions */
-        for (uint32_t i = 0; i < patchImg.region_count; i++) {
-            const mt7921u_fw_dl_region_t *r = &patchImg.regions[i];
-            uint8_t dlReq[12];
-            mt_put_le32(dlReq + 0, r->target_addr);
-            mt_put_le32(dlReq + 4, r->data_len);
-            mt_put_le32(dlReq + 8, r->dl_mode);
-
-            uint32_t initCmd = r->use_patch_start_cmd
-                ? MT_MCU_CMD(MT_MCU_CMD_PATCH_START_REQ)
-                : MT_MCU_CMD(MT_MCU_CMD_TARGET_ADDRESS_LEN_REQ);
-
-            status = Mt7921uUsbSendMcuCmdSync(DevCtx, initCmd, dlReq, sizeof(dlReq), TRUE, NULL, 0, NULL);
-            if (!NT_SUCCESS(status)) {
-                goto release_sem;
-            }
-
-            status = Mt7921uStreamFwRegion(DevCtx, patchRaw + r->data_offset, r->data_len);
-            if (!NT_SUCCESS(status)) {
-                goto release_sem;
-            }
+    for (uint32_t i = 0; i < ramImg.region_count && NT_SUCCESS(status); i++) {
+        if (!ramImg.regions[i].skip_download) {
+            status = Mt7921uDownloadRegion(DevCtx, ramRaw, &ramImg.regions[i]);
         }
-
-        uint8_t finishReq[4] = { 0, 0, 0, 0 };
+    }
+    if (NT_SUCCESS(status)) {
+        uint8_t startReq[8];
+        mt_put_le32(startReq + 0, ramImg.start_option);
+        mt_put_le32(startReq + 4, ramImg.start_override_addr);
         status = Mt7921uUsbSendMcuCmdSync(
-            DevCtx,
-            MT_MCU_CMD(MT_MCU_CMD_PATCH_FINISH_REQ),
-            finishReq,
-            sizeof(finishReq),
-            TRUE,
-            NULL,
-            0,
-            NULL
-        );
-
-release_sem:
-        mt_put_le32(semReq, MT_PATCH_SEM_RELEASE);
-        (void)Mt7921uUsbSendMcuCmdSync(
-            DevCtx,
-            MT_MCU_CMD(MT_MCU_CMD_PATCH_SEM_CONTROL),
-            semReq,
-            sizeof(semReq),
-            TRUE,
-            NULL,
-            0,
-            NULL
-        );
-        if (!NT_SUCCESS(status)) {
-            goto cleanup_dl;
-        }
+            DevCtx, MT_MCU_CMD(MT_MCU_CMD_FW_START_REQ), startReq, sizeof(startReq), TRUE, NULL, 0, NULL);
     }
-
-    /* 3. Upload RAM firmware regions */
-    for (uint32_t i = 0; i < ramImg.region_count; i++) {
-        const mt7921u_fw_dl_region_t *r = &ramImg.regions[i];
-        if (r->skip_download) {
-            continue;
-        }
-
-        uint8_t dlReq[12];
-        mt_put_le32(dlReq + 0, r->target_addr);
-        mt_put_le32(dlReq + 4, r->data_len);
-        mt_put_le32(dlReq + 8, r->dl_mode);
-
-        uint32_t initCmd = r->use_patch_start_cmd
-            ? MT_MCU_CMD(MT_MCU_CMD_PATCH_START_REQ)
-            : MT_MCU_CMD(MT_MCU_CMD_TARGET_ADDRESS_LEN_REQ);
-
-        status = Mt7921uUsbSendMcuCmdSync(DevCtx, initCmd, dlReq, sizeof(dlReq), TRUE, NULL, 0, NULL);
-        if (!NT_SUCCESS(status)) {
-            goto cleanup_dl;
-        }
-
-        status = Mt7921uStreamFwRegion(DevCtx, ramRaw + r->data_offset, r->data_len);
-        if (!NT_SUCCESS(status)) {
-            goto cleanup_dl;
-        }
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uPollReg32(
+            DevCtx, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY, MT_TOP_MISC2_FW_N9_RDY, 1500, 10);
     }
-
-    /* 4. Start WM RAM firmware */
-    uint8_t startReq[8];
-    mt_put_le32(startReq + 0, ramImg.start_option);
-    mt_put_le32(startReq + 4, ramImg.start_override_addr);
-    status = Mt7921uUsbSendMcuCmdSync(
-        DevCtx,
-        MT_MCU_CMD(MT_MCU_CMD_FW_START_REQ),
-        startReq,
-        sizeof(startReq),
-        TRUE,
-        NULL,
-        0,
-        NULL
-    );
-    if (!NT_SUCCESS(status)) {
-        goto cleanup_dl;
-    }
-
-    /* 5. Wait for N9 firmware ready */
-    status = Mt7921uPollReg32(
-        DevCtx,
-        MT_CONN_ON_MISC,
-        MT_TOP_MISC2_FW_N9_RDY,
-        MT_TOP_MISC2_FW_N9_RDY,
-        1500,
-        10
-    );
-
-cleanup_dl:
     (void)Mt7921uUsbRmwReg32(DevCtx, MT_UDMA_TX_QSEL, MT_FW_DL_EN, 0);
 
     if (NT_SUCCESS(status)) {
         DevCtx->FwLoaded = TRUE;
-
-        /* 6. Query NIC capabilities (MAC address, 2.4/5/6 GHz, NSS, HT/VHT/HE) */
-        uint8_t capResp[1024];
-        size_t capRespLen = 0;
-        if (NT_SUCCESS(Mt7921uUsbSendMcuCmdSync(
-                DevCtx,
-                MT_MCU_CE_CMD(MT_MCU_CE_CMD_GET_NIC_CAPAB),
-                NULL,
-                0,
-                TRUE,
-                capResp,
-                sizeof(capResp),
-                &capRespLen))) {
-            mt7921u_mcu_resp_view_t capView;
-            if (mt7921u_mcu_parse_rxd(
-                    MT_MCU_CE_CMD(MT_MCU_CE_CMD_GET_NIC_CAPAB),
-                    capResp,
-                    capRespLen,
-                    0,
-                    &capView) == MT_OK) {
-                (void)mt7921u_mcu_parse_nic_capab(capView.payload, capView.payload_len, &DevCtx->NicCap);
-            }
-        }
-
-        (void)mt7921u_build_radio_profile(&DevCtx->NicCap, &DevCtx->RadioProfile);
-        status = Mt7921uMacInit(DevCtx);
+        (void)RtlStringCchPrintfA(DevCtx->FirmwareVersion, MT_ARRAY_SIZE(DevCtx->FirmwareVersion), "%.10s-%.15s",
+                                  (const char *)ramImg.fw_ver, (const char *)ramImg.build_date);
     }
 
 cleanup:
-    ExFreePoolWithTag(patchRaw, MT7921U_POOL_TAG);
-    ExFreePoolWithTag(ramRaw, MT7921U_POOL_TAG);
+    if (patchRaw != NULL) {
+        ExFreePoolWithTag(patchRaw, MT7921U_POOL_TAG);
+    }
+    if (ramRaw != NULL) {
+        ExFreePoolWithTag(ramRaw, MT7921U_POOL_TAG);
+    }
+    return status;
+}
+
+/* MAC address, bands, streams and PHY features of this module */
+static NTSTATUS
+Mt7921uQueryCapabilities(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    const uint32_t cmd = MT_MCU_CE_CMD(MT_MCU_CE_CMD_GET_NIC_CAPAB);
+    const size_t respCap = 1024;
+    size_t respLen = 0;
+    mt7921u_mcu_resp_view_t view;
+
+    uint8_t *resp = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, respCap, MT7921U_POOL_TAG);
+    if (resp == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    NTSTATUS status = Mt7921uUsbSendMcuCmdSync(DevCtx, cmd, NULL, 0, TRUE, resp, respCap, &respLen);
+    if (NT_SUCCESS(status) &&
+        (mt7921u_mcu_parse_rxd(cmd, resp, respLen, 0, &view) != MT_OK ||
+         mt7921u_mcu_parse_nic_capab(view.payload, view.payload_len, &DevCtx->NicCap) != MT_OK ||
+         !DevCtx->NicCap.has_mac_addr ||
+         mt7921u_build_radio_profile(&DevCtx->NicCap, DevCtx->CountryCode, &DevCtx->RadioProfile) != MT_OK)) {
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    ExFreePoolWithTag(resp, MT7921U_POOL_TAG);
     return status;
 }
 
 _Use_decl_annotations_
 NTSTATUS
-Mt7921uMacInit(
-    PMT7921U_DEVICE_CONTEXT DevCtx
+Mt7921uSetMacEnable(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    BOOLEAN Enable
 )
 {
-    uint8_t *cmdBuf;
-    size_t cmdLen = 0;
-    uint8_t seq = 0;
-    NTSTATUS status;
-
-    cmdBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 2048, MT7921U_POOL_TAG);
-    if (cmdBuf == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_mac_enable_cmd(&DevCtx->McuSeq, 0u, Enable != FALSE, MT7921U_MCU_OUT(DevCtx));
+    NTSTATUS status = Mt7921uMcuSubmit(
+        DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_MAC_INIT_CTRL), st, TRUE, NULL, 0, NULL);
+    if (!NT_SUCCESS(status) || !Enable) {
+        return status;
     }
 
-    /* 1. Initialize EFUSE buffer mode */
-    if (mt7921u_mcu_build_set_eeprom_cmd(&DevCtx->McuSeq, cmdBuf, 2048, &cmdLen, &seq) == MT_OK) {
-        status = Mt7921uUsbSendPrebuiltMcuCmdSync(DevCtx, cmdBuf, cmdLen, seq, TRUE);
-        if (!NT_SUCCESS(status)) {
-            goto out;
-        }
+    Mt7921uMcuLock(DevCtx);
+    st = mt7921u_mcu_build_channel_domain_cmd(&DevCtx->McuSeq, &DevCtx->RadioProfile, MT7921U_MCU_OUT(DevCtx));
+    status = Mt7921uMcuSubmit(DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_CHAN_DOMAIN), st, FALSE, NULL, 0, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
-    /* 2. Configure MDP max RX length (1536), A-MSDU de-agg, and 802.3 RX header translation */
-    (void)Mt7921uUsbRmwReg32(
-        DevCtx,
-        MT_MDP_DCR1,
-        MT_MDP_DCR1_MAX_RX_LEN,
-        mt_field_prep(MT_MDP_DCR1_MAX_RX_LEN, 1536u)
-    );
-    (void)Mt7921uUsbRmwReg32(
-        DevCtx,
-        MT_MDP_DCR0,
-        0u,
-        MT_MDP_DCR0_DAMSDU_EN | MT_MDP_DCR0_RX_HDR_TRANS_EN
-    );
+    /* Receive path on the first channel we have; connecting and scanning retune it. */
+    const mt_band_profile_t *band = &DevCtx->RadioProfile.bands[0];
+    mt7921u_chan_switch_params_t ch;
+    RtlZeroMemory(&ch, sizeof(ch));
+    ch.control_ch = band->channels[0].channel_num;
+    ch.center_ch = ch.control_ch;
+    ch.bw = MT_CMD_CBW_20MHZ;
+    ch.tx_streams = (DevCtx->NicCap.nss == 1u) ? 1u : 2u;
+    ch.rx_streams = ch.tx_streams;
+    ch.switch_reason = MT_CH_SWITCH_NORMAL;
+    ch.channel_band = (uint8_t)band->band_id;
+    Mt7921uMcuLock(DevCtx);
+    st = mt7921u_mcu_build_channel_switch_cmd(&DevCtx->McuSeq, &ch, true, MT7921U_MCU_OUT(DevCtx));
+    return Mt7921uMcuSubmit(DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_SET_RX_PATH), st, TRUE, NULL, 0, NULL);
+}
 
-    /* 3. Enable band 0 MAC */
-    if (mt7921u_mcu_build_mac_enable_cmd(&DevCtx->McuSeq, 0u, true, cmdBuf, 2048, &cmdLen, &seq) == MT_OK) {
-        status = Mt7921uUsbSendPrebuiltMcuCmdSync(DevCtx, cmdBuf, cmdLen, seq, TRUE);
-        if (!NT_SUCCESS(status)) {
-            goto out;
-        }
+/* Create or remove our interface (OMAC 0) with the current MAC address. */
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uSetDevInfo(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    BOOLEAN Enable
+)
+{
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_dev_info_cmd(
+        &DevCtx->McuSeq, 0u, 0u, DevCtx->MacAddr, Enable != FALSE, MT7921U_MCU_OUT(DevCtx));
+    return Mt7921uMcuSubmit(
+        DevCtx, MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_DEV_INFO_UPDATE), st, TRUE, NULL, 0, NULL);
+}
+
+static NTSTATUS
+Mt7921uMacInit(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    /* 1. Calibration data comes from the EFUSE */
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_set_eeprom_cmd(&DevCtx->McuSeq, MT7921U_MCU_OUT(DevCtx));
+    NTSTATUS status = Mt7921uMcuSubmit(
+        DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_EFUSE_BUFFER_MODE), st, TRUE, NULL, 0, NULL);
+
+    /* 2. Maximum receive length, A-MSDU splitting and 802.11 to 802.3 translation in hardware */
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uUsbRmwReg32(DevCtx, MT_MDP_DCR1, MT_MDP_DCR1_MAX_RX_LEN,
+                                    mt_field_prep(MT_MDP_DCR1_MAX_RX_LEN, 1536u));
+    }
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uUsbRmwReg32(DevCtx, MT_MDP_DCR0, 0u,
+                                    MT_MDP_DCR0_DAMSDU_EN | MT_MDP_DCR0_RX_HDR_TRANS_EN);
     }
 
-    /* 4. Push channel domain list (2.4 / 5 / 6 GHz) to firmware */
-    if (mt7921u_mcu_build_channel_domain_cmd(
-            &DevCtx->McuSeq,
-            &DevCtx->RadioProfile,
-            cmdBuf,
-            2048,
-            &cmdLen,
-            &seq) == MT_OK) {
-        (void)Mt7921uUsbSendPrebuiltMcuCmdSync(DevCtx, cmdBuf, cmdLen, seq, FALSE);
+    /* 3. RTS threshold 2347: RTS/CTS only where the rate control asks for it */
+    if (NT_SUCCESS(status)) {
+        Mt7921uMcuLock(DevCtx);
+        st = mt7921u_mcu_build_rts_threshold_cmd(&DevCtx->McuSeq, 0x92bu, MT7921U_MCU_OUT(DevCtx));
+        status = Mt7921uMcuSubmit(DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_PROTECT_CTRL), st, TRUE, NULL, 0, NULL);
     }
 
-    /* 5. Enable radio LED control and turn radio LED ON */
-    if (mt7921u_mcu_build_radio_led_cmd(
-            &DevCtx->McuSeq,
-            MT_EXT_CMD_RADIO_LED_CTRL_ENABLE,
-            cmdBuf,
-            2048,
-            &cmdLen,
-            &seq) == MT_OK) {
-        (void)Mt7921uUsbSendPrebuiltMcuCmdSync(DevCtx, cmdBuf, cmdLen, seq, FALSE);
+    /* 4. MAC, regulatory channel list, receive path, interface */
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uSetMacEnable(DevCtx, TRUE);
     }
-    if (mt7921u_mcu_build_radio_led_cmd(
-            &DevCtx->McuSeq,
-            MT_EXT_CMD_RADIO_ON_LED,
-            cmdBuf,
-            2048,
-            &cmdLen,
-            &seq) == MT_OK) {
-        (void)Mt7921uUsbSendPrebuiltMcuCmdSync(DevCtx, cmdBuf, cmdLen, seq, FALSE);
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uSetDevInfo(DevCtx, TRUE);
     }
-
-    /* 6. Activate primary station OMAC (index 0) with permanent MAC address */
-    if (DevCtx->NicCap.has_mac_addr) {
-        mt7921u_mlme_init(&DevCtx->Mlme, DevCtx->NicCap.mac_addr);
-        if (mt7921u_mcu_build_dev_info_cmd(
-                &DevCtx->McuSeq,
-                0u,
-                0u,
-                DevCtx->NicCap.mac_addr,
-                true,
-                cmdBuf,
-                2048,
-                &cmdLen,
-                &seq) == MT_OK) {
-            (void)Mt7921uUsbSendPrebuiltMcuCmdSync(DevCtx, cmdBuf, cmdLen, seq, TRUE);
-        }
+    if (NT_SUCCESS(status) && !DevCtx->SoftwareRadioOn) {
+        status = Mt7921uSetMacEnable(DevCtx, FALSE); /* the user had switched the radio off */
     }
-
-    DevCtx->SoftwareRadioOn = TRUE;
-    status = STATUS_SUCCESS;
-
-out:
-    ExFreePoolWithTag(cmdBuf, MT7921U_POOL_TAG);
     return status;
 }
 
@@ -696,7 +674,7 @@ Mt7921uHardwareBringUp(
         return status;
     }
 
-    status = Mt7921uUsbStartReaders(DevCtx);
+    status = Mt7921uUsbStartPipes(DevCtx);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -706,10 +684,40 @@ Mt7921uHardwareBringUp(
         return status;
     }
 
-    /* Force firmware operation mode into normal state before firmware download */
+    /* The operation mode has to be set before the firmware download */
     (void)Mt7921uUsbWriteReg32(DevCtx, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
 
-    return Mt7921uLoadFirmwareAndBoot(DevCtx);
+    status = Mt7921uLoadFirmwareAndBoot(DevCtx);
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uQueryCapabilities(DevCtx);
+    }
+    if (NT_SUCCESS(status)) {
+        if (mt_mac_is_zero(DevCtx->MacAddr)) {
+            RtlCopyMemory(DevCtx->MacAddr, DevCtx->NicCap.mac_addr, 6u);
+        }
+        status = Mt7921uMacInit(DevCtx);
+    }
+    return status;
+}
+
+/* Reset the chip and load the firmware again. The caller has already given up the connection. */
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uHardwareRestart(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    /* Failures in here are reported to the caller instead of starting another recovery. */
+    InterlockedExchange(&DevCtx->BusHung, MT7921U_BUS_RESTARTING);
+    Mt7921uUsbStopPipes(DevCtx);
+    DevCtx->FwLoaded = FALSE;
+
+    NTSTATUS status = Mt7921uWfsysReset(DevCtx);
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uHardwareBringUp(DevCtx);
+    }
+    InterlockedExchange(&DevCtx->BusHung, MT7921U_BUS_OK);
+    return status;
 }
 
 _Use_decl_annotations_
@@ -718,23 +726,38 @@ Mt7921uEvtRecoveryWorkItem(
     WDFWORKITEM WorkItem
 )
 {
-    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
-    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetDeviceContext(device);
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetDeviceContext(WdfWorkItemGetParentObject(WorkItem));
+    BOOLEAN giveUp = FALSE;
 
-    KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
-        "mt7921u: Running WFSYS + firmware recovery sequence\n"));
+    WdfWaitLockAcquire(devCtx->StateLock, NULL);
 
-    Mt7921uUsbStopReaders(devCtx);
-    devCtx->FwLoaded = FALSE;
+    /*
+     * Outside D0 there is nothing to repair, because the next D0 entry restarts a dead firmware.
+     * A restart may also have happened between the request and this call.
+     */
+    if (devCtx->InD0 && devCtx->BusHung == MT7921U_BUS_HUNG) {
+        /* The OS must learn that the connection and pending tasks are gone before the chip forgets them. */
+        Mt7921uStationReset(devCtx);
 
-    if (NT_SUCCESS(Mt7921uWfsysReset(devCtx)) &&
-        NT_SUCCESS(Mt7921uUsbPowerOn(devCtx)) &&
-        NT_SUCCESS(Mt7921uPollReg32(devCtx, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON, MT_TOP_MISC2_FW_PWR_ON, 500, 10)) &&
-        NT_SUCCESS(Mt7921uUsbStartReaders(devCtx)) &&
-        NT_SUCCESS(Mt7921uDmaInit(devCtx, FALSE))) {
-        (void)Mt7921uUsbWriteReg32(devCtx, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
-        (void)Mt7921uLoadFirmwareAndBoot(devCtx);
+        NTSTATUS status = Mt7921uHardwareRestart(devCtx);
+        if (NT_SUCCESS(status)) {
+            devCtx->RecoveryFailures = 0;
+            MT7921uTrace(DPFLTR_WARNING_LEVEL, "Adapter recovered\n");
+        } else {
+            devCtx->RecoveryFailures++;
+            devCtx->InD0 = FALSE;
+            giveUp = TRUE;
+            MT7921uTrace(DPFLTR_ERROR_LEVEL, "Recovery failed: 0x%08X\n", status);
+        }
     }
 
-    InterlockedExchange(&devCtx->BusHung, 0);
+    InterlockedExchange(&devCtx->BusHung, MT7921U_BUS_OK);
+    const ULONG failures = devCtx->RecoveryFailures;
+    WdfWaitLockRelease(devCtx->StateLock);
+
+    if (giveUp) {
+        /* Let PnP restart the device, but not for ever. */
+        WdfDeviceSetFailed(devCtx->WdfDevice,
+            (failures < MT7921U_MAX_RECOVERY_FAILURES) ? WdfDeviceFailedAttemptRestart : WdfDeviceFailedNoRestart);
+    }
 }

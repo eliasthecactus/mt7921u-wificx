@@ -35,6 +35,8 @@
 #define MT_TXD2_SUB_TYPE            MT_GENMASK(3, 0)
 #define MT_TXD2_FRAME_TYPE          MT_GENMASK(5, 4)
 #define MT_TXD2_MULTICAST           MT_BIT(10)
+#define MT_TXD2_BIP                 MT_BIT(11)
+#define MT_TXD2_HTC_VLD             MT_BIT(13)
 #define MT_TXD2_MAX_TX_TIME         MT_GENMASK(23, 16)
 #define MT_TXD2_FIX_RATE            MT_BIT(31)
 
@@ -49,17 +51,41 @@
 #define MT_TXD3_SN_VALID            MT_BIT(31)
 
 /* TXD DW5 */
+#define MT_TXD5_ADD_BA              MT_BIT(14)
 #define MT_TXD5_PID                 MT_GENMASK(7, 0)
 #define MT_TXD5_TX_STATUS_FMT       MT_BIT(8)
 #define MT_TXD5_TX_STATUS_MCU       MT_BIT(9)
 #define MT_TXD5_TX_STATUS_HOST      MT_BIT(10)
 
+/* TXD DW6: fixed rate */
+#define MT_TXD6_FIXED_BW            MT_BIT(2)
+#define MT_TXD6_TX_RATE             MT_GENMASK(29, 16)
+#define MT_TX_RATE_MODE             MT_GENMASK(9, 6)
+#define MT_TX_RATE_IDX              MT_GENMASK(5, 0)
+#define MT_TX_RATE_MODE_CCK             0u
+#define MT_TX_RATE_MODE_OFDM            1u
+#define MT_CCK_RATE_1M              0u
+#define MT_OFDM_RATE_6M             11u
+
 /* TXD DW7 */
+#define MT_TXD7_SPE_IDX             MT_GENMASK(15, 11)
+#define MT_TXD7_SPE_2ANT            24u
 #define MT_TXD7_HW_AMSDU            MT_BIT(10)
 #define MT_TXD7_SUB_TYPE            MT_GENMASK(19, 16)
 #define MT_TXD7_TYPE                MT_GENMASK(21, 20)
 #define MT_TXD7_IP_SUM              MT_BIT(28)
 #define MT_TXD7_UDP_TCP_SUM         MT_BIT(29)
+
+/* TXD DW8: 802.11 frame type mirror on USB */
+#define MT_TXD8_L_SUB_TYPE          MT_GENMASK(3, 0)
+#define MT_TXD8_L_TYPE              MT_GENMASK(5, 4)
+
+/* LMAC queue indices */
+#define MT_LMAC_Q_BK                0u
+#define MT_LMAC_Q_BE                1u
+#define MT_LMAC_Q_VI                2u
+#define MT_LMAC_Q_VO                3u
+#define MT_LMAC_Q_ALTX0             0x10u /* management */
 
 /* TX header formats */
 typedef enum mt_tx_hdr_format {
@@ -105,7 +131,10 @@ typedef enum mt_tx_pkt_fmt {
 #define MT_RXD2_NORMAL_HDR_TRANS    MT_BIT(13)
 #define MT_RXD2_NORMAL_HDR_OFFSET   MT_GENMASK(15, 14)
 #define MT_RXD2_NORMAL_TID          MT_GENMASK(19, 16)
+#define MT_RXD2_NORMAL_AMSDU_ERR    MT_BIT(23)
 #define MT_RXD2_NORMAL_MAX_LEN_ERR  MT_BIT(24)
+#define MT_RXD2_NORMAL_HDR_TRANS_ERR MT_BIT(25)
+#define MT_RXD2_NORMAL_FRAG         MT_BIT(27)
 #define MT_RXD2_NORMAL_NON_AMPDU    MT_BIT(30)
 
 /* RXD DW3 */
@@ -113,6 +142,9 @@ typedef enum mt_tx_pkt_fmt {
 
 /* RXD DW4 */
 #define MT_RXD4_NORMAL_PAYLOAD_FMT  MT_GENMASK(1, 0)
+#define MT_RXD4_MID_AMSDU_FRAME     2u
+#define MT_RXD4_LAST_AMSDU_FRAME    1u
+#define MT_RXD4_FIRST_AMSDU_FRAME   3u
 
 /* P-RXV DW1 RCPI fields */
 #define MT_PRXV_RCPI0               MT_GENMASK(7, 0)
@@ -144,11 +176,17 @@ typedef struct mt7921u_txd_params {
     uint8_t frame_type;
     uint8_t sub_type;
     mt_tx_hdr_format_t hdr_format;
-    bool is_multicast;
+    uint8_t hdr_len;        /* 802.11 header length, 802_11 format only */
+    bool is_multicast;      /* 802_11 format only: group receiver address */
+    bool is_ethertype;      /* 802_3 format only: DIX frame, not an 802.2 length */
     bool protect_frame;
     bool no_ack;
     bool request_tx_status;
-    bool checksum_offload;
+    bool hw_amsdu;
+    bool add_ba_req;        /* the frame is an ADDBA request for `tid` */
+    bool fixed_rate;        /* lowest basic rate of `is_2ghz`, for management and multicast */
+    bool is_2ghz;
+    uint8_t num_antennas;
 } mt7921u_txd_params_t;
 
 typedef struct mt7921u_rxd_info {
@@ -157,14 +195,28 @@ typedef struct mt7921u_rxd_info {
     uint16_t wlan_idx;
     uint8_t bssid_idx;
     uint8_t band_idx;
+    bool is_6ghz;
+    bool is_5ghz;
     uint8_t channel_num;
     uint8_t tid;
     uint8_t sec_mode;
+    uint8_t key_id;
     bool hdr_translated_8023;
     bool decrypted;
     bool fcs_error;
     bool mic_error;
     bool is_amsdu;
+    bool amsdu_first;
+    bool amsdu_last;
+    bool hdr_trans_error;
+    bool is_fragment;
+    bool non_ampdu;
+    bool has_fc;            /* group 4: fields of the original 802.11 header */
+    uint16_t frame_control;
+    uint16_t seq_ctrl;
+    uint16_t qos_ctrl;
+    bool has_pn;            /* group 1 */
+    uint64_t pn;
     bool has_rssi;
     int8_t chain_rssi_dbm[4];
     uint32_t timestamp_us;
@@ -174,6 +226,9 @@ typedef struct mt7921u_rxd_info {
 
 /* Convert MediaTek RCPI byte to RSSI in dBm: (rcpi - 220) / 2. */
 int8_t mt7921u_rcpi_to_rssi_dbm(uint8_t rcpi);
+
+/* Strongest chain, or -127 when the frame carried no signal information. */
+int8_t mt7921u_rxd_best_rssi(const mt7921u_rxd_info_t *info);
 
 /* Encode a 64-byte Connac2 USB TXD (TXWI) into `out_txd[64]`. */
 mt_status_t mt7921u_encode_txd(

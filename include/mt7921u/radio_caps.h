@@ -71,10 +71,12 @@ typedef struct mt7921u_radio_profile {
 
 /*
  * Build a complete 2.4/5/6 GHz radio & PHY capability profile from decoded
- * MT7921U GET_NIC_CAPAB hardware capabilities.
+ * MT7921U GET_NIC_CAPAB hardware capabilities. `alpha2` is the configured country; NULL or an
+ * unknown one selects world rules (no 6 GHz, passive scanning at 5 GHz).
  */
 mt_status_t mt7921u_build_radio_profile(
     const mt7921u_nic_capab_t *nic_cap,
+    const uint8_t *alpha2,
     mt7921u_radio_profile_t *out_profile
 );
 

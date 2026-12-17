@@ -31,6 +31,44 @@ static bool is_5ghz_dfs_channel(uint8_t ch)
     return (ch >= 52u && ch <= 144u);
 }
 
+/*
+ * Coarse regulatory rules. They are deliberately conservative: wherever active scanning is not
+ * clearly allowed the channel stays passive, so the station transmits there only after it heard
+ * an access point. Countries that are not listed get the world rules ("00").
+ */
+typedef struct reg_rule {
+    uint8_t last_2g_active;   /* channels above it, up to 13, are passive (0 = not allowed) */
+    bool ch_12_13;
+    bool ch_144;
+    bool unii3;
+    bool active_5g;           /* non-DFS 5 GHz channels may be probed */
+    uint8_t last_6g;          /* highest 6 GHz channel, 0 = band not allowed */
+} reg_rule_t;
+
+static const reg_rule_t g_reg_world = { 11u, true, true, true, false, 0u };
+static const reg_rule_t g_reg_etsi = { 13u, true, false, false, true, 93u };
+static const reg_rule_t g_reg_fcc = { 11u, false, true, true, true, 233u };
+static const reg_rule_t g_reg_japan = { 13u, true, true, false, true, 93u };
+
+static const char g_etsi_countries[] =
+    "ATBEBGCHCYCZDEDKEEESFIFRGBGRHRHUIEISITLILTLULVMTNLNOPLPTROSESISK";
+
+static const reg_rule_t *find_rule(const uint8_t alpha2[2])
+{
+    if (alpha2[0] == 'U' && alpha2[1] == 'S') {
+        return &g_reg_fcc;
+    }
+    if (alpha2[0] == 'J' && alpha2[1] == 'P') {
+        return &g_reg_japan;
+    }
+    for (size_t i = 0u; i + 2u < sizeof(g_etsi_countries); i += 2u) {
+        if ((uint8_t)g_etsi_countries[i] == alpha2[0] && (uint8_t)g_etsi_countries[i + 1u] == alpha2[1]) {
+            return &g_reg_etsi;
+        }
+    }
+    return NULL;
+}
+
 uint16_t mt7921u_channel_to_freq_mhz(mt_band_id_t band, uint8_t channel_num)
 {
     switch (band) {
@@ -83,6 +121,7 @@ static void add_phy_if_present(
 
 mt_status_t mt7921u_build_radio_profile(
     const mt7921u_nic_capab_t *nic_cap,
+    const uint8_t *alpha2,
     mt7921u_radio_profile_t *out_profile
 )
 {
@@ -92,9 +131,12 @@ mt_status_t mt7921u_build_radio_profile(
 
     memset(out_profile, 0, sizeof(*out_profile));
 
-    /* Default world regulatory domain ("00") until updated */
-    out_profile->alpha2[0] = '0';
-    out_profile->alpha2[1] = '0';
+    const reg_rule_t *rule = (alpha2 != NULL) ? find_rule(alpha2) : NULL;
+    out_profile->alpha2[0] = (rule != NULL) ? alpha2[0] : (uint8_t)'0';
+    out_profile->alpha2[1] = (rule != NULL) ? alpha2[1] : (uint8_t)'0';
+    if (rule == NULL) {
+        rule = &g_reg_world;
+    }
     out_profile->supports_wpa3_sae = true;
     out_profile->supports_mfp = true;
     out_profile->supports_gcmp_256 = nic_cap->has_he;
@@ -131,12 +173,12 @@ mt_status_t mt7921u_build_radio_profile(
         b->band_id = MT_BAND_2GHZ;
         b->enabled = true;
 
-        for (uint8_t ch = 1u; ch <= 13u; ch++) {
+        for (uint8_t ch = 1u; ch <= (rule->ch_12_13 ? 13u : 11u); ch++) {
             mt_channel_def_t *c = &b->channels[b->num_channels++];
             c->channel_num = ch;
             c->center_freq_mhz = mt7921u_channel_to_freq_mhz(MT_BAND_2GHZ, ch);
             c->dfs_required = false;
-            c->passive_only = (ch >= 12u);
+            c->passive_only = (ch > rule->last_2g_active);
         }
 
         b->phy_types[b->num_phy_types++] = MT_PHY_HRDSSS_B;
@@ -149,7 +191,6 @@ mt_status_t mt7921u_build_radio_profile(
         }
 
         b->channel_widths_mhz[b->num_channel_widths_mhz++] = 20u;
-        b->channel_widths_mhz[b->num_channel_widths_mhz++] = 40u;
     }
 
     /* 3. Build 5 GHz band */
@@ -160,11 +201,14 @@ mt_status_t mt7921u_build_radio_profile(
 
         for (size_t i = 0; i < MT_ARRAY_SIZE(g_5ghz_channels); i++) {
             uint8_t ch = g_5ghz_channels[i];
+            if ((ch == 144u && !rule->ch_144) || (ch >= 149u && !rule->unii3)) {
+                continue;
+            }
             mt_channel_def_t *c = &b->channels[b->num_channels++];
             c->channel_num = ch;
             c->center_freq_mhz = mt7921u_channel_to_freq_mhz(MT_BAND_5GHZ, ch);
             c->dfs_required = is_5ghz_dfs_channel(ch);
-            c->passive_only = c->dfs_required;
+            c->passive_only = c->dfs_required || !rule->active_5g;
         }
 
         b->phy_types[b->num_phy_types++] = MT_PHY_OFDM_A;
@@ -187,13 +231,16 @@ mt_status_t mt7921u_build_radio_profile(
     }
 
     /* 4. Build 6 GHz band (Wi-Fi 6E, HE only) */
-    if (has_6g && nic_cap->has_he) {
+    if (has_6g && nic_cap->has_he && rule->last_6g != 0u) {
         mt_band_profile_t *b = &out_profile->bands[out_profile->num_bands++];
         b->band_id = MT_BAND_6GHZ;
         b->enabled = true;
 
         for (size_t i = 0; i < MT_ARRAY_SIZE(g_6ghz_channels); i++) {
             uint8_t ch = g_6ghz_channels[i];
+            if (ch > rule->last_6g) {
+                break;
+            }
             mt_channel_def_t *c = &b->channels[b->num_channels++];
             c->channel_num = ch;
             c->center_freq_mhz = mt7921u_channel_to_freq_mhz(MT_BAND_6GHZ, ch);

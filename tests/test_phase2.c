@@ -63,33 +63,33 @@ static void test_wdi_phase2_command_decoders_and_indications(void)
 
     /* 1. WDI_TASK_SET_RADIO_STATE */
     mt_wdi_tlv_writer_init(&w, buf, sizeof(buf));
-    assert(mt_wdi_tlv_put_u8(&w, WDI_TLV_SOFTWARE_RADIO_STATE, 1u) == MT_OK);
+    assert(mt_wdi_tlv_put_u8(&w, MT_WDI_TLV_RADIO_STATE_PARAMETERS, 1u) == MT_OK);
     mt_wdi_radio_state_req_t rreq;
     assert(mt_wdi_decode_set_radio_state(buf, w.pos, &rreq) == MT_OK);
     assert(rreq.software_radio_on == true);
 
     /* 2. WDI_SET_POWER_STATE with Dx reason */
     mt_wdi_tlv_writer_init(&w, buf, sizeof(buf));
-    assert(mt_wdi_tlv_put_u32(&w, WDI_TLV_POWER_STATE, 3u) == MT_OK);
-    assert(mt_wdi_tlv_put_u32(&w, WDI_TLV_SET_POWER_DX_REASON, 2u) == MT_OK);
+    assert(mt_wdi_tlv_put_u32(&w, MT_WDI_TLV_POWER_STATE, 3u) == MT_OK);
+    assert(mt_wdi_tlv_put_u32(&w, MT_WDI_TLV_SET_POWER_DX_REASON, 2u) == MT_OK);
     mt_wdi_power_state_req_t preq;
     assert(mt_wdi_decode_set_power_state(buf, w.pos, &preq) == MT_OK);
     assert(preq.power_state == 3u);
     assert(preq.has_dx_reason && preq.dx_reason == 2u);
 
     /* 3. WDI_SET_PRIVACY_EXEMPTION_LIST (EAPOL 0x888E) */
-    uint8_t ex_entry[6];
-    mt_put_le16(ex_entry + 0, 0x888eu);
-    mt_put_le16(ex_entry + 2, MT_WDI_EXEMPT_ALWAYS);
-    mt_put_le16(ex_entry + 4, MT_WDI_EXEMPT_PACKET_BOTH);
+    uint8_t ex_entry[10];
+    mt_put_be16(ex_entry + 0, 0x888eu); /* network byte order */
+    mt_put_le32(ex_entry + 2, MT_WDI_EXEMPT_ALWAYS);
+    mt_put_le32(ex_entry + 6, MT_WDI_EXEMPT_PACKET_BOTH);
 
     mt_wdi_tlv_writer_init(&w, buf, sizeof(buf));
-    assert(mt_wdi_tlv_put(&w, WDI_TLV_PRIVACY_EXEMPTION, ex_entry, sizeof(ex_entry)) == MT_OK);
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_PRIVACY_EXEMPTION_ENTRY, ex_entry, sizeof(ex_entry)) == MT_OK);
     mt_wdi_privacy_exemption_list_t ex_list;
     assert(mt_wdi_decode_privacy_exemption_list(buf, w.pos, &ex_list) == MT_OK);
     assert(ex_list.count == 1u);
     assert(ex_list.entries[0].ether_type == 0x888eu);
-    assert(ex_list.entries[0].exempt_packet_type == MT_WDI_EXEMPT_PACKET_BOTH);
+    assert(ex_list.entries[0].packet_type == MT_WDI_EXEMPT_PACKET_BOTH);
 
     /* 4. WDI_SET_MULTICAST_LIST */
     const uint8_t mcast[12] = {
@@ -97,7 +97,7 @@ static void test_wdi_phase2_command_decoders_and_indications(void)
         0x33, 0x33, 0x00, 0x00, 0x00, 0x01
     };
     mt_wdi_tlv_writer_init(&w, buf, sizeof(buf));
-    assert(mt_wdi_tlv_put(&w, WDI_TLV_MULTICAST_LIST, mcast, sizeof(mcast)) == MT_OK);
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_MULTICAST_LIST, mcast, sizeof(mcast)) == MT_OK);
     mt_wdi_multicast_list_t mlist;
     assert(mt_wdi_decode_multicast_list(buf, w.pos, &mlist) == MT_OK);
     assert(mlist.count == 2u);
@@ -105,25 +105,25 @@ static void test_wdi_phase2_command_decoders_and_indications(void)
 
     /* 5. WDI_SET_RECEIVE_PACKET_FILTER */
     mt_wdi_tlv_writer_init(&w, buf, sizeof(buf));
-    assert(mt_wdi_tlv_put_u32(&w, WDI_TLV_PACKET_FILTER,
+    assert(mt_wdi_tlv_put_u32(&w, MT_WDI_TLV_PACKET_FILTER_PARAMETERS,
                               MT_WDI_PKT_FILTER_DIRECTED | MT_WDI_PKT_FILTER_PROMISCUOUS) == MT_OK);
     mt_wdi_packet_filter_req_t freq;
     assert(mt_wdi_decode_packet_filter(buf, w.pos, &freq) == MT_OK);
     uint32_t fif = mt7921u_wdi_filter_to_fif(freq.filter_mask);
     assert((fif & MT7921_FILTER_ENABLE) != 0u);
-    assert((fif & MT7921_FILTER_OTHER_BSS) != 0u);
+    assert((fif & MT7921_FILTER_OTHER_BSS) == 0u);
 
     /* 6. Unsolicited Radio State Indication */
     size_t ind_len = 0;
-    assert(mt_wdi_build_radio_state_indication(0u, true, false, buf, sizeof(buf), &ind_len) == MT_OK);
+    assert(mt_wdi_build_radio_status_indication(0u, true, false, buf, sizeof(buf), &ind_len) == MT_OK);
     assert(ind_len == MT_WDI_MSG_HDR_SIZE + 6u);
     mt_wdi_msg_hdr_t ind_hdr;
     assert(mt_wdi_parse_msg_hdr(buf, ind_len, &ind_hdr) == MT_OK);
     assert(ind_hdr.transaction_id == 0u);
     mt_wdi_tlv_view_t rview;
-    assert(mt_wdi_tlv_find(buf + MT_WDI_MSG_HDR_SIZE, ind_len - MT_WDI_MSG_HDR_SIZE, WDI_TLV_RADIO_STATE, &rview) == MT_OK);
+    assert(mt_wdi_tlv_find(buf + MT_WDI_MSG_HDR_SIZE, ind_len - MT_WDI_MSG_HDR_SIZE, MT_WDI_TLV_RADIO_STATE, &rview) == MT_OK);
     assert(rview.length == 2u);
-    assert(rview.value[0] == 0u && rview.value[1] == 1u);
+    assert(rview.value[0] == 1u && rview.value[1] == 0u); /* hardware on, software off */
 }
 
 static void test_radio_profile_builder(void)
@@ -149,10 +149,10 @@ static void test_radio_profile_builder(void)
     cap.rx_ldpc = true;
 
     mt7921u_radio_profile_t prof;
-    assert(mt7921u_build_radio_profile(&cap, &prof) == MT_OK);
+    assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"US", &prof) == MT_OK);
     assert(prof.num_bands == 3u);
     assert(prof.num_phys == 6u);
-    assert(prof.bands[0].band_id == MT_BAND_2GHZ && prof.bands[0].num_channels == 13u);
+    assert(prof.bands[0].band_id == MT_BAND_2GHZ && prof.bands[0].num_channels == 11u);
     assert(prof.bands[1].band_id == MT_BAND_5GHZ && prof.bands[1].num_channels == 25u);
     assert(prof.bands[2].band_id == MT_BAND_6GHZ && prof.bands[2].num_channels == 59u);
     assert(prof.bands[2].num_phy_types == 1u && prof.bands[2].phy_types[0] == MT_PHY_HE_AX);
@@ -160,9 +160,30 @@ static void test_radio_profile_builder(void)
     assert(prof.bands[2].channels[0].channel_num == 1u && prof.bands[2].channels[0].passive_only == true);
     assert(prof.bands[2].channels[1].channel_num == 5u && prof.bands[2].channels[1].passive_only == false);
 
+    assert(prof.bands[1].channels[0].channel_num == 36u && prof.bands[1].channels[0].passive_only == false);
+
+    /* ETSI: 2.4 GHz up to 13, no U-NII-3, 6 GHz only in the lower 480 MHz */
+    assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"CH", &prof) == MT_OK);
+    assert(prof.num_bands == 3u && prof.bands[0].num_channels == 13u);
+    assert(prof.bands[0].channels[12].passive_only == false);
+    const mt_band_profile_t *eu5 = &prof.bands[1];
+    const mt_band_profile_t *eu6 = &prof.bands[2];
+    assert(eu5->channels[eu5->num_channels - 1u].channel_num == 140u);
+    assert(eu6->channels[eu6->num_channels - 1u].channel_num == 93u);
+
+    /* World rules, used without a country or with an unknown one: no 6 GHz, passive 5 GHz */
+    assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"ZZ", &prof) == MT_OK);
+    assert(prof.alpha2[0] == '0' && prof.alpha2[1] == '0');
+    assert(mt7921u_build_radio_profile(&cap, NULL, &prof) == MT_OK);
+    assert(prof.num_bands == 2u && prof.alpha2[0] == '0');
+    assert(prof.bands[0].num_channels == 13u && prof.bands[0].channels[11].passive_only == true);
+    for (uint32_t i = 0u; i < prof.bands[1].num_channels; i++) {
+        assert(prof.bands[1].channels[i].passive_only == true);
+    }
+
     /* Dual-band Wi-Fi 6 MT7921U (no 6 GHz) */
     cap.has_6ghz = false;
-    assert(mt7921u_build_radio_profile(&cap, &prof) == MT_OK);
+    assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"US", &prof) == MT_OK);
     assert(prof.num_bands == 2u);
 }
 
@@ -212,7 +233,7 @@ static void test_phase2_mcu_builders(void)
     assert(dev_body[8] == 1u);
     assert(memcmp(dev_body + 10, mac, 6u) == 0);
 
-    /* 5. SET_CHAN_DOMAIN from full tri-band profile (13 + 25 + 59 = 97 channels) */
+    /* 5. SET_CHAN_DOMAIN from full tri-band profile (11 + 25 + 59 = 95 channels) */
     mt7921u_nic_capab_t cap;
     memset(&cap, 0, sizeof(cap));
     cap.has_2ghz = true;
@@ -222,20 +243,20 @@ static void test_phase2_mcu_builders(void)
     cap.nss = 2u;
 
     mt7921u_radio_profile_t prof;
-    assert(mt7921u_build_radio_profile(&cap, &prof) == MT_OK);
+    assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"US", &prof) == MT_OK);
     assert(mt7921u_mcu_build_channel_domain_cmd(&seq, &prof, cmd_buf, sizeof(cmd_buf),
                                                 &cmd_len, &out_seq) == MT_OK);
     txd = (const mt7921u_mcu_txd_t *)(cmd_buf + 4);
     assert(txd->cid == MT_MCU_CE_CMD_SET_CHAN_DOMAIN);
     const uint8_t *dom = cmd_buf + 4 + sizeof(*txd);
-    assert(dom[0] == '0' && dom[1] == '0');
-    assert(dom[8] == 13u && dom[9] == 25u && dom[10] == 59u);
+    assert(dom[0] == 'U' && dom[1] == 'S');
+    assert(dom[8] == 11u && dom[9] == 25u && dom[10] == 59u);
     /* First 2.4 GHz channel = 1 */
     assert(mt_get_le16(dom + 12u) == 1u);
-    /* First 5 GHz channel = 36 (at offset 12 + 13*8) */
-    assert(mt_get_le16(dom + 12u + (13u * 8u)) == 36u);
-    /* First 6 GHz channel = 1 (at offset 12 + 38*8) */
-    assert(mt_get_le16(dom + 12u + (38u * 8u)) == 1u);
+    /* First 5 GHz channel = 36 (at offset 12 + 11*8) */
+    assert(mt_get_le16(dom + 12u + (11u * 8u)) == 36u);
+    /* First 6 GHz channel = 1 (at offset 12 + 36*8) */
+    assert(mt_get_le16(dom + 12u + (36u * 8u)) == 1u);
 }
 
 int main(void)

@@ -306,7 +306,7 @@ static void test_txd_and_rxd_descriptors(void)
     txp.hdr_format = MT_HDR_FORMAT_802_3;
     txp.protect_frame = true;
     txp.request_tx_status = true;
-    txp.checksum_offload = true;
+    txp.is_ethertype = true;
 
     uint8_t txd[MT_USB_TXD_SIZE];
     assert(mt7921u_encode_txd(&txp, txd) == MT_OK);
@@ -315,17 +315,15 @@ static void test_txd_and_rxd_descriptors(void)
     uint32_t dw1 = mt_get_le32(txd + 4u);
     uint32_t dw3 = mt_get_le32(txd + 12u);
     uint32_t dw5 = mt_get_le32(txd + 20u);
-    uint32_t dw7 = mt_get_le32(txd + 28u);
 
     assert(mt_field_get(MT_TXD0_TX_BYTES, dw0) == (1500u + MT_USB_TXD_SIZE));
-    assert(mt_field_get(MT_TXD0_ETH_TYPE_OFFSET, dw0) == 6u);
+    assert(mt_field_get(MT_TXD0_PKT_FMT, dw0) == 1u); /* store and forward */
     assert((dw1 & MT_TXD1_LONG_FORMAT) != 0u);
     assert((dw1 & MT_TXD1_ETH_802_3) != 0u);
     assert(mt_field_get(MT_TXD1_WLAN_IDX, dw1) == 3u);
     assert(mt_field_get(MT_TXD1_TID, dw1) == 5u);
     assert((dw3 & MT_TXD3_PROTECT_FRAME) != 0u);
     assert(mt_field_get(MT_TXD5_PID, dw5) == 7u);
-    assert((dw7 & (MT_TXD7_IP_SUM | MT_TXD7_UDP_TCP_SUM)) == (MT_TXD7_IP_SUM | MT_TXD7_UDP_TCP_SUM));
 
     /* RXD parsing with Groups 2 + 3 + 2-byte header pad + 20-byte 802.3 payload */
     /* Base (24) + Group 2 (8) + Group 3 (8) + pad (2) + payload (20) = 62 bytes */
@@ -370,6 +368,15 @@ static void test_txd_and_rxd_descriptors(void)
     assert(rinfo.chain_rssi_dbm[1] == -55);
     assert(rinfo.payload_offset == 42u);
     assert(rinfo.payload_len == 20u);
+
+    /* Every truncation of the descriptor is rejected or stays inside the buffer (ASan checks). */
+    for (size_t n = 0u; n < sizeof(rxd_buf); n++) {
+        uint8_t *cut = (uint8_t *)malloc(n + 1u);
+        assert(cut != NULL);
+        memcpy(cut, rxd_buf, n);
+        assert(mt7921u_parse_rxd(cut, n, &rinfo) != MT_OK);
+        free(cut);
+    }
 }
 
 static uint8_t *load_file_bytes(const char *path, size_t *out_len)

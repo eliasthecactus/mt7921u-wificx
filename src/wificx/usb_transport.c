@@ -9,6 +9,24 @@
 
 static EVT_WDF_USB_READER_COMPLETION_ROUTINE Mt7921uEvtCmdRespReadComplete;
 static EVT_WDF_USB_READER_COMPLETION_ROUTINE Mt7921uEvtDataRxReadComplete;
+static EVT_WDF_USB_READERS_FAILED Mt7921uEvtReadersFailed;
+
+#define MT7921U_RX_TRANSFER_BYTES  4096
+#define MT7921U_RX_PENDING_READS   8
+
+_Use_decl_annotations_
+VOID
+Mt7921uTriggerRecovery(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    PCSTR Reason
+)
+{
+    /* BusHung stays set until the recovery has finished, so a failing recovery cannot re-arm itself. */
+    if (InterlockedCompareExchange(&DevCtx->BusHung, MT7921U_BUS_HUNG, MT7921U_BUS_OK) == MT7921U_BUS_OK) {
+        MT7921uTrace(DPFLTR_ERROR_LEVEL, "%s, resetting the adapter\n", Reason);
+        WdfWorkItemEnqueue(DevCtx->RecoveryWorkItem);
+    }
+}
 
 static NTSTATUS
 Mt7921uSendVendorCtrlReq(
@@ -39,7 +57,7 @@ Mt7921uSendVendorCtrlReq(
         pMemDesc = &memDesc;
     }
 
-    WdfWaitLockAcquire(DevCtx->CtrlLock, NULL);
+    WdfWaitLockAcquire(DevCtx->UsbCtrlLock, NULL);
 
     for (int attempt = 0; attempt < MT7921U_CTRL_MAX_RETRIES; attempt++) {
         status = WdfUsbTargetDeviceSendControlTransferSynchronously(
@@ -63,14 +81,10 @@ Mt7921uSendVendorCtrlReq(
         }
     }
 
-    WdfWaitLockRelease(DevCtx->CtrlLock);
+    WdfWaitLockRelease(DevCtx->UsbCtrlLock);
 
-    if (status == STATUS_IO_TIMEOUT &&
-        InterlockedCompareExchange(&DevCtx->BusHung, 1, 0) == 0 &&
-        DevCtx->RecoveryWorkItem != NULL) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: USB EP0 control timeout — queueing WFSYS recovery\n"));
-        WdfWorkItemEnqueue(DevCtx->RecoveryWorkItem);
+    if (status == STATUS_IO_TIMEOUT) {
+        Mt7921uTriggerRecovery(DevCtx, "control transfer timeout");
     }
 
     return status;
@@ -90,21 +104,29 @@ Mt7921uUsbInit(
     uint32_t outIdx = 0;
     NTSTATUS status;
 
-    WDF_USB_DEVICE_CREATE_CONFIG_INIT(&usbCreateConfig, USBD_CLIENT_CONTRACT_VERSION_602);
-    status = WdfUsbTargetDeviceCreateWithParameters(
-        DevCtx->WdfDevice,
-        &usbCreateConfig,
-        WDF_NO_OBJECT_ATTRIBUTES,
-        &DevCtx->UsbDevice
-    );
-    if (!NT_SUCCESS(status)) {
-        return status;
+    /* PrepareHardware can run again for the same device; the USB target then already exists. */
+    if (DevCtx->UsbDevice == NULL) {
+        WDF_USB_DEVICE_CREATE_CONFIG_INIT(&usbCreateConfig, USBD_CLIENT_CONTRACT_VERSION_602);
+        status = WdfUsbTargetDeviceCreateWithParameters(
+            DevCtx->WdfDevice,
+            &usbCreateConfig,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &DevCtx->UsbDevice
+        );
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
 
     WdfUsbTargetDeviceGetDeviceDescriptor(DevCtx->UsbDevice, &devDesc);
     DevCtx->UsbVid = devDesc.idVendor;
     DevCtx->UsbPid = devDesc.idProduct;
     DevCtx->DeviceInfo = mt7921u_lookup_usb_device(DevCtx->UsbVid, DevCtx->UsbPid);
+
+    if (DevCtx->DeviceInfo == NULL) {
+        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Unknown adapter %04x:%04x\n", DevCtx->UsbVid, DevCtx->UsbPid);
+        return STATUS_NOT_SUPPORTED;
+    }
 
     WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_SINGLE_INTERFACE(&selectParams);
     status = WdfUsbTargetDeviceSelectConfig(DevCtx->UsbDevice, WDF_NO_OBJECT_ATTRIBUTES, &selectParams);
@@ -124,6 +146,8 @@ Mt7921uUsbInit(
         if (pipe == NULL || pipeInfo.PipeType != WdfUsbPipeTypeBulk) {
             continue;
         }
+        /* The UDMA engine ends every transfer by itself; transfers need not be multiples of wMaxPacketSize. */
+        WdfUsbTargetPipeSetNoMaximumPacketSizeCheck(pipe);
 
         if (WdfUsbTargetPipeIsInEndpoint(pipe)) {
             if (inIdx < MT_EP_IN_MAX) {
@@ -151,6 +175,7 @@ Mt7921uUsbInit(
         DevCtx,
         MT7921U_MCU_RESP_MAX_BYTES
     );
+    cmdReaderCfg.EvtUsbTargetPipeReadersFailed = Mt7921uEvtReadersFailed;
     status = WdfUsbTargetPipeConfigContinuousReader(DevCtx->InPipes[MT_EP_IN_CMD_RESP], &cmdReaderCfg);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -162,53 +187,68 @@ Mt7921uUsbInit(
         &dataReaderCfg,
         Mt7921uEvtDataRxReadComplete,
         DevCtx,
-        4096
+        MT7921U_RX_TRANSFER_BYTES
     );
+    dataReaderCfg.NumPendingReads = MT7921U_RX_PENDING_READS;
+    dataReaderCfg.EvtUsbTargetPipeReadersFailed = Mt7921uEvtReadersFailed;
     status = WdfUsbTargetPipeConfigContinuousReader(DevCtx->InPipes[MT_EP_IN_PKT_RX], &dataReaderCfg);
     return status;
 }
 
-_Use_decl_annotations_
-NTSTATUS
-Mt7921uUsbStartReaders(
-    PMT7921U_DEVICE_CONTEXT DevCtx
+static BOOLEAN
+Mt7921uEvtReadersFailed(
+    _In_ WDFUSBPIPE Pipe,
+    _In_ NTSTATUS Status,
+    _In_ USBD_STATUS UsbdStatus
 )
 {
-    NTSTATUS status;
-
-    if (DevCtx->ReadersActive) {
-        return STATUS_SUCCESS;
-    }
-
-    for (uint32_t i = 0; i < MT_EP_IN_MAX; i++) {
-        status = WdfIoTargetStart(WdfUsbTargetPipeGetIoTarget(DevCtx->InPipes[i]));
-        if (!NT_SUCCESS(status)) {
-            Mt7921uUsbStopReaders(DevCtx);
-            return status;
-        }
-    }
-
-    DevCtx->ReadersActive = TRUE;
-    return STATUS_SUCCESS;
+    UNREFERENCED_PARAMETER(Pipe);
+    MT7921uTrace(DPFLTR_WARNING_LEVEL, "Bulk-IN reader failed: 0x%08X (USBD 0x%08X)\n", Status, (ULONG)UsbdStatus);
+    return TRUE; /* reset the pipe and go on reading */
 }
 
 _Use_decl_annotations_
-VOID
-Mt7921uUsbStopReaders(
+NTSTATUS
+Mt7921uUsbStartPipes(
     PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
-    if (!DevCtx->ReadersActive) {
+    if (DevCtx->PipesStarted) {
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS status = STATUS_SUCCESS;
+    for (uint32_t i = 0; i < MT_EP_OUT_MAX && NT_SUCCESS(status); i++) {
+        status = WdfIoTargetStart(WdfUsbTargetPipeGetIoTarget(DevCtx->OutPipes[i]));
+    }
+    for (uint32_t i = 0; i < MT_EP_IN_MAX && NT_SUCCESS(status); i++) {
+        status = WdfIoTargetStart(WdfUsbTargetPipeGetIoTarget(DevCtx->InPipes[i]));
+    }
+
+    DevCtx->PipesStarted = TRUE; /* also after a failure, so that the pipes already running get stopped */
+    if (!NT_SUCCESS(status)) {
+        Mt7921uUsbStopPipes(DevCtx);
+    }
+    return status;
+}
+
+/* Cancels all bulk transfers and waits for their completion routines. */
+_Use_decl_annotations_
+VOID
+Mt7921uUsbStopPipes(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    if (!DevCtx->PipesStarted) {
         return;
     }
-
-    for (uint32_t i = 0; i < MT_EP_IN_MAX; i++) {
-        if (DevCtx->InPipes[i] != NULL) {
-            WdfIoTargetStop(WdfUsbTargetPipeGetIoTarget(DevCtx->InPipes[i]), WdfIoTargetCancelSentIo);
-        }
+    for (uint32_t i = 0; i < MT_EP_OUT_MAX; i++) {
+        WdfIoTargetStop(WdfUsbTargetPipeGetIoTarget(DevCtx->OutPipes[i]), WdfIoTargetCancelSentIo);
     }
-
-    DevCtx->ReadersActive = FALSE;
+    for (uint32_t i = 0; i < MT_EP_IN_MAX; i++) {
+        WdfIoTargetStop(WdfUsbTargetPipeGetIoTarget(DevCtx->InPipes[i]), WdfIoTargetCancelSentIo);
+    }
+    DevCtx->PipesStarted = FALSE;
 }
 
 _Use_decl_annotations_
@@ -339,6 +379,103 @@ Mt7921uUsbSendBulkSync(
 }
 
 _Use_decl_annotations_
+VOID
+Mt7921uMcuLock(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    WdfWaitLockAcquire(DevCtx->McuLock, NULL);
+}
+
+static VOID
+Mt7921uMcuExpect(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ BOOLEAN Active,
+    _In_ uint32_t Cmd
+)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
+    DevCtx->McuWaitActive = Active;
+    if (Active) {
+        DevCtx->McuWaitCmd = Cmd;
+        DevCtx->McuExpectedSeq = DevCtx->McuTxSeq;
+        DevCtx->McuRespLen = 0;
+        KeClearEvent(&DevCtx->McuRespEvent);
+    }
+    KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
+}
+
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uMcuSubmit(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    uint32_t Cmd,
+    mt_status_t BuildStatus,
+    BOOLEAN WaitResp,
+    uint8_t *RespBuf,
+    size_t RespCap,
+    size_t *OutRespLen
+)
+{
+    NTSTATUS status;
+
+    if (OutRespLen != NULL) {
+        *OutRespLen = 0;
+    }
+    if (BuildStatus != MT_OK) {
+        WdfWaitLockRelease(DevCtx->McuLock);
+        return (BuildStatus == MT_ERR_UNSUPPORTED) ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+    }
+
+    if (DevCtx->BusHung == MT7921U_BUS_HUNG) {
+        WdfWaitLockRelease(DevCtx->McuLock); /* do not add another timeout to the one that led here */
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (WaitResp) {
+        Mt7921uMcuExpect(DevCtx, TRUE, Cmd);
+    }
+
+    status = Mt7921uUsbSendBulkSync(DevCtx, MT_EP_OUT_INBAND_CMD, DevCtx->McuTxBuf, DevCtx->McuTxLen);
+    if (NT_SUCCESS(status) && WaitResp) {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -((LONGLONG)MT7921U_MCU_RESP_TIMEOUT_MS * 10000LL);
+        status = KeWaitForSingleObject(&DevCtx->McuRespEvent, Executive, KernelMode, FALSE, &timeout);
+        status = (status == STATUS_SUCCESS) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+    }
+
+    if (WaitResp) {
+        /* From here on the completion routine no longer touches McuRespBuf; McuLock keeps others out. */
+        Mt7921uMcuExpect(DevCtx, FALSE, 0);
+        if (NT_SUCCESS(status)) {
+            mt7921u_mcu_resp_view_t view;
+            if (mt7921u_mcu_parse_rxd(Cmd, DevCtx->McuRespBuf, DevCtx->McuRespLen, 0, &view) != MT_OK) {
+                status = STATUS_DEVICE_PROTOCOL_ERROR;
+            } else if (mt7921u_mcu_check_response(Cmd, view.payload, view.payload_len) != MT_OK) {
+                MT7921uTrace(DPFLTR_ERROR_LEVEL, "Firmware refused command 0x%08x\n", Cmd);
+                status = STATUS_IO_DEVICE_ERROR;
+            } else if (RespBuf != NULL) {
+                const size_t copyLen = min(RespCap, DevCtx->McuRespLen);
+                RtlCopyMemory(RespBuf, DevCtx->McuRespBuf, copyLen);
+                if (OutRespLen != NULL) {
+                    *OutRespLen = copyLen; /* never more than the caller's buffer holds */
+                }
+            }
+        }
+    }
+
+    RtlSecureZeroMemory(DevCtx->McuTxBuf, DevCtx->McuTxLen); /* may have carried a key */
+    WdfWaitLockRelease(DevCtx->McuLock);
+
+    if (status == STATUS_IO_TIMEOUT) {
+        Mt7921uTriggerRecovery(DevCtx, "firmware command timeout");
+    }
+    return status;
+}
+
+_Use_decl_annotations_
 NTSTATUS
 Mt7921uUsbSendMcuCmdSync(
     PMT7921U_DEVICE_CONTEXT DevCtx,
@@ -351,236 +488,89 @@ Mt7921uUsbSendMcuCmdSync(
     size_t *OutRespLen
 )
 {
-    uint8_t *txBuf;
-    size_t txCap;
-    size_t txLen = 0;
-    uint8_t seq = 0;
-    uint8_t ep = 0;
-    mt_status_t mstat;
-    NTSTATUS status;
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_usb_cmd(&DevCtx->McuSeq, Cmd, Body, BodyLen, MT7921U_MCU_OUT(DevCtx), NULL);
+    return Mt7921uMcuSubmit(DevCtx, Cmd, st, WaitResp, RespBuf, RespCap, OutRespLen);
+}
+
+/* A message from the firmware: the response someone waits for, or an event. */
+static VOID
+Mt7921uOnMcuMessage(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_reads_bytes_(Len) const uint8_t *Raw,
+    _In_ size_t Len
+)
+{
     KIRQL oldIrql;
 
-    txCap = sizeof(mt7921u_mcu_txd_t) + BodyLen + MT_USB_HDR_SIZE + MT_USB_TAIL_SIZE + 8u;
-    txBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, txCap, MT7921U_POOL_TAG);
-    if (txBuf == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    WdfWaitLockAcquire(DevCtx->McuLock, NULL);
-
-    mstat = mt7921u_mcu_build_usb_cmd(
-        &DevCtx->McuSeq,
-        Cmd,
-        Body,
-        BodyLen,
-        txBuf,
-        txCap,
-        &txLen,
-        &seq,
-        &ep
-    );
-    if (mstat != MT_OK) {
-        WdfWaitLockRelease(DevCtx->McuLock);
-        ExFreePoolWithTag(txBuf, MT7921U_POOL_TAG);
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (WaitResp) {
-        KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
-        DevCtx->McuWaitActive = TRUE;
-        DevCtx->McuExpectedSeq = seq;
-        DevCtx->McuRespLen = 0;
-        KeClearEvent(&DevCtx->McuRespEvent);
-        KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
-    }
-
-    status = Mt7921uUsbSendBulkSync(DevCtx, (mt_usb_out_ep_t)ep, txBuf, txLen);
-    if (NT_SUCCESS(status) && WaitResp) {
-        LARGE_INTEGER timeout;
-        timeout.QuadPart = -((LONGLONG)MT7921U_MCU_RESP_TIMEOUT_MS * 10000LL);
-
-        NTSTATUS waitStatus = KeWaitForSingleObject(
-            &DevCtx->McuRespEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            &timeout
-        );
-
-        KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
-        DevCtx->McuWaitActive = FALSE;
-        if (waitStatus == STATUS_SUCCESS) {
-            size_t copyLen = DevCtx->McuRespLen;
-            if (RespBuf != NULL && RespCap > 0) {
-                if (copyLen > RespCap) {
-                    copyLen = RespCap;
-                }
-                RtlCopyMemory(RespBuf, DevCtx->McuRespBuf, copyLen);
-            }
-            if (OutRespLen != NULL) {
-                *OutRespLen = DevCtx->McuRespLen;
-            }
-            status = STATUS_SUCCESS;
-        } else {
-            status = STATUS_IO_TIMEOUT;
+    KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
+    if (DevCtx->McuWaitActive && DevCtx->McuRespLen == 0) {
+        /* The waiting command decides about the header format, which is shorter for the patch commands. */
+        mt7921u_mcu_resp_view_t view;
+        if (mt7921u_mcu_parse_rxd(DevCtx->McuWaitCmd, Raw, Len, DevCtx->McuExpectedSeq, &view) == MT_OK &&
+            !mt7921u_mcu_is_unsolicited(&view) &&
+            mt7921u_mcu_check_response(DevCtx->McuWaitCmd, view.payload, view.payload_len) != MT_ERR_SEQ_MISMATCH) {
+            DevCtx->McuRespLen = min(Len, sizeof(DevCtx->McuRespBuf));
+            RtlCopyMemory(DevCtx->McuRespBuf, Raw, DevCtx->McuRespLen);
+            KeSetEvent(&DevCtx->McuRespEvent, IO_NO_INCREMENT, FALSE);
+            KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
+            return;
         }
-        KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
-    } else if (WaitResp) {
-        KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
-        DevCtx->McuWaitActive = FALSE;
-        KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
+    }
+    KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
+
+    mt7921u_mcu_resp_view_t event;
+    if (mt7921u_mcu_parse_rxd(0, Raw, Len, 0, &event) == MT_OK && mt7921u_mcu_is_unsolicited(&event)) {
+        Mt7921uOnMcuEvent(DevCtx, &event);
+    }
+}
+
+/* Both bulk-IN pipes can carry both kinds of traffic, so the descriptor decides. */
+static VOID
+Mt7921uOnBulkIn(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ WDFMEMORY Buffer,
+    _In_ size_t NumBytesTransferred
+)
+{
+    const uint8_t *raw = (const uint8_t *)WdfMemoryGetBuffer(Buffer, NULL);
+    size_t len = 0;
+
+    if (NumBytesTransferred < 4u || mt7921u_usb_rx_entry_len(raw, NumBytesTransferred, &len) != MT_OK) {
+        return;
     }
 
-    WdfWaitLockRelease(DevCtx->McuLock);
-    ExFreePoolWithTag(txBuf, MT7921U_POOL_TAG);
-    return status;
+    const uint32_t dw0 = mt_get_le32(raw);
+    const uint32_t type = mt_field_get(MT_RXD0_PKT_TYPE, dw0);
+    if (type == MT_RX_PKT_RX_EVENT && mt_field_get(MT_RXD0_PKT_FLAG, dw0) != 1u) {
+        Mt7921uOnMcuMessage(DevCtx, raw, len);
+    } else if (type == MT_RX_PKT_NORMAL || type == MT_RX_PKT_NORMAL_MCU || type == MT_RX_PKT_RX_EVENT) {
+        Mt7921uOnRxPacket(DevCtx, raw, len);
+    }
 }
 
 _Use_decl_annotations_
-NTSTATUS
-Mt7921uUsbSendPrebuiltMcuCmdSync(
-    PMT7921U_DEVICE_CONTEXT DevCtx,
-    const uint8_t *TxBuf,
-    size_t TxLen,
-    uint8_t ExpectedSeq,
-    BOOLEAN WaitResp
-)
-{
-    NTSTATUS status;
-    KIRQL oldIrql;
-
-    if (TxBuf == NULL || TxLen == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    WdfWaitLockAcquire(DevCtx->McuLock, NULL);
-
-    if (WaitResp) {
-        KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
-        DevCtx->McuWaitActive = TRUE;
-        DevCtx->McuExpectedSeq = ExpectedSeq;
-        DevCtx->McuRespLen = 0;
-        KeClearEvent(&DevCtx->McuRespEvent);
-        KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
-    }
-
-    status = Mt7921uUsbSendBulkSync(DevCtx, MT_EP_OUT_INBAND_CMD, TxBuf, TxLen);
-    if (NT_SUCCESS(status) && WaitResp) {
-        LARGE_INTEGER timeout;
-        timeout.QuadPart = -((LONGLONG)MT7921U_MCU_RESP_TIMEOUT_MS * 10000LL);
-
-        NTSTATUS waitStatus = KeWaitForSingleObject(
-            &DevCtx->McuRespEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            &timeout
-        );
-
-        KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
-        DevCtx->McuWaitActive = FALSE;
-        KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
-        status = (waitStatus == STATUS_SUCCESS) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
-    } else if (WaitResp) {
-        KeAcquireSpinLock(&DevCtx->McuRespLock, &oldIrql);
-        DevCtx->McuWaitActive = FALSE;
-        KeReleaseSpinLock(&DevCtx->McuRespLock, oldIrql);
-    }
-
-    WdfWaitLockRelease(DevCtx->McuLock);
-    return status;
-}
-
 static VOID
 Mt7921uEvtCmdRespReadComplete(
-    _In_ WDFUSBPIPE Pipe,
-    _In_ WDFMEMORY Buffer,
-    _In_ size_t NumBytesTransferred,
-    _In_ WDFCONTEXT Context
+    WDFUSBPIPE Pipe,
+    WDFMEMORY Buffer,
+    size_t NumBytesTransferred,
+    WDFCONTEXT Context
 )
 {
-    PMT7921U_DEVICE_CONTEXT devCtx = (PMT7921U_DEVICE_CONTEXT)Context;
-    const uint8_t *raw;
-    size_t pktLen = 0;
-    KIRQL oldIrql;
-
     UNREFERENCED_PARAMETER(Pipe);
-
-    if (NumBytesTransferred < MT_RXD_BASE_SIZE) {
-        return;
-    }
-
-    raw = (const uint8_t *)WdfMemoryGetBuffer(Buffer, NULL);
-    if (mt7921u_usb_rx_entry_len(raw, NumBytesTransferred, &pktLen) != MT_OK) {
-        return;
-    }
-
-    KeAcquireSpinLock(&devCtx->McuRespLock, &oldIrql);
-    BOOLEAN matchedSync = FALSE;
-    if (devCtx->McuWaitActive && pktLen >= sizeof(mt7921u_mcu_rxd_t) - 4u) {
-        const mt7921u_mcu_rxd_t *rxd = (const mt7921u_mcu_rxd_t *)raw;
-        if (rxd->seq == devCtx->McuExpectedSeq) {
-            size_t copyLen = pktLen;
-            if (copyLen > sizeof(devCtx->McuRespBuf)) {
-                copyLen = sizeof(devCtx->McuRespBuf);
-            }
-            RtlCopyMemory(devCtx->McuRespBuf, raw, copyLen);
-            devCtx->McuRespLen = copyLen;
-            KeSetEvent(&devCtx->McuRespEvent, IO_NO_INCREMENT, FALSE);
-            matchedSync = TRUE;
-        }
-    }
-    KeReleaseSpinLock(&devCtx->McuRespLock, oldIrql);
-
-    /* Dispatch unsolicited MCU events (e.g., HW scan completion) */
-    if (!matchedSync && pktLen >= sizeof(mt7921u_mcu_rxd_t)) {
-        const mt7921u_mcu_rxd_t *rxd = (const mt7921u_mcu_rxd_t *)raw;
-        if (rxd->eid == MT_MCU_EVENT_SCAN_DONE) {
-            mt7921u_scan_done_info_t doneInfo;
-            if (mt7921u_mcu_parse_scan_done_event(
-                    raw + sizeof(mt7921u_mcu_rxd_t),
-                    pktLen - sizeof(mt7921u_mcu_rxd_t),
-                    &doneInfo) == MT_OK) {
-                Mt7921uOnScanDoneEvent(devCtx, &doneInfo);
-            }
-        }
-    }
+    Mt7921uOnBulkIn((PMT7921U_DEVICE_CONTEXT)Context, Buffer, NumBytesTransferred);
 }
 
+_Use_decl_annotations_
 static VOID
 Mt7921uEvtDataRxReadComplete(
-    _In_ WDFUSBPIPE Pipe,
-    _In_ WDFMEMORY Buffer,
-    _In_ size_t NumBytesTransferred,
-    _In_ WDFCONTEXT Context
+    WDFUSBPIPE Pipe,
+    WDFMEMORY Buffer,
+    size_t NumBytesTransferred,
+    WDFCONTEXT Context
 )
 {
-    PMT7921U_DEVICE_CONTEXT devCtx = (PMT7921U_DEVICE_CONTEXT)Context;
-    const uint8_t *raw;
-    mt7921u_rxd_info_t rxdInfo;
-
     UNREFERENCED_PARAMETER(Pipe);
-
-    if (NumBytesTransferred < MT_RXD_BASE_SIZE) {
-        return;
-    }
-
-    raw = (const uint8_t *)WdfMemoryGetBuffer(Buffer, NULL);
-    if (mt7921u_parse_rxd(raw, NumBytesTransferred, &rxdInfo) != MT_OK) {
-        return;
-    }
-
-    if (rxdInfo.fcs_error || rxdInfo.payload_len == 0u) {
-        return;
-    }
-
-    if (rxdInfo.pkt_type == MT_RX_PKT_NORMAL || rxdInfo.pkt_type == MT_RX_PKT_NORMAL_MCU) {
-        if (rxdInfo.hdr_translated_8023) {
-            /* Hardware-decap 802.3 Ethernet data frame -> NetAdapterCx RX queue */
-            Mt7921uOnRxDataFrame8023(devCtx, raw + rxdInfo.payload_offset, rxdInfo.payload_len);
-        } else {
-            /* Raw 802.11 management frame (Beacon / Probe Response / Auth / Assoc) */
-            Mt7921uOnRxMgmtFrame(devCtx, &rxdInfo, raw + rxdInfo.payload_offset, rxdInfo.payload_len);
-        }
-    }
+    Mt7921uOnBulkIn((PMT7921U_DEVICE_CONTEXT)Context, Buffer, NumBytesTransferred);
 }

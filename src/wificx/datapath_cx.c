@@ -1,6 +1,7 @@
 /*
  * SPDX-License-Identifier: BSD-3-Clause
- * NetAdapterCx 2.0+ TX and RX data queues for MT7921U (802.3 HW encap/decap offload).
+ * NetAdapterCx transmit and receive queues. The chip adds and removes the 802.11 header of data
+ * frames, so both directions handle 802.3 frames.
  */
 
 #include "driver.h"
@@ -8,8 +9,9 @@
 typedef struct _MT7921U_TXQ_CONTEXT {
     PMT7921U_DEVICE_CONTEXT DeviceCtx;
     NET_EXTENSION VirtualAddressExtension;
-    uint8_t WmmTid;
-    uint8_t NextPid;
+    NET_EXTENSION ExemptionExtension;
+    uint8_t Tid;
+    BOOLEAN NotificationEnabled;       /* TxLock */
 } MT7921U_TXQ_CONTEXT, *PMT7921U_TXQ_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MT7921U_TXQ_CONTEXT, Mt7921uGetTxQueueContext)
@@ -21,14 +23,7 @@ typedef struct _MT7921U_RXQ_CONTEXT {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MT7921U_RXQ_CONTEXT, Mt7921uGetRxQueueContext)
 
-typedef struct _MT7921U_ASYNC_TX_CONTEXT {
-    PMT7921U_DEVICE_CONTEXT DeviceCtx;
-    uint8_t *UsbBuf;
-} MT7921U_ASYNC_TX_CONTEXT, *PMT7921U_ASYNC_TX_CONTEXT;
-
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MT7921U_ASYNC_TX_CONTEXT, Mt7921uGetAsyncTxContext)
-
-static EVT_WDF_REQUEST_COMPLETION_ROUTINE Mt7921uEvtAsyncDataTxComplete;
+static EVT_WDF_REQUEST_COMPLETION_ROUTINE Mt7921uEvtDataTxComplete;
 static EVT_PACKET_QUEUE_ADVANCE Mt7921uEvtTxQueueAdvance;
 static EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED Mt7921uEvtTxQueueSetNotificationEnabled;
 static EVT_PACKET_QUEUE_CANCEL Mt7921uEvtTxQueueCancel;
@@ -36,82 +31,239 @@ static EVT_PACKET_QUEUE_ADVANCE Mt7921uEvtRxQueueAdvance;
 static EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED Mt7921uEvtRxQueueSetNotificationEnabled;
 static EVT_PACKET_QUEUE_CANCEL Mt7921uEvtRxQueueCancel;
 
-static VOID
-Mt7921uEvtAsyncDataTxComplete(
-    _In_ WDFREQUEST Request,
-    _In_ WDFIOTARGET Target,
-    _In_ PWDF_REQUEST_COMPLETION_PARAMS Params,
-    _In_ WDFCONTEXT Context
+/* ------------------------------------------------------------------ */
+/* Transmit                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * All requests and buffers are allocated once. When they run out, packets stay in the ring until
+ * a transfer completes, which is the back-pressure the network stack needs.
+ */
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uTxEntriesCreate(
+    PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
-    PMT7921U_ASYNC_TX_CONTEXT txCtx = (PMT7921U_ASYNC_TX_CONTEXT)Context;
+    const size_t bufLen = mt7921u_usb_tx_size(MT_DATAPATH_MAX_FRAME_LEN);
 
-    UNREFERENCED_PARAMETER(Target);
-
-    if (txCtx != NULL) {
-        if (!NT_SUCCESS(Params->IoStatus.Status) && txCtx->DeviceCtx != NULL) {
-            InterlockedIncrement64((volatile LONG64 *)&txCtx->DeviceCtx->Stats.tx_errors);
-        }
-        if (txCtx->UsbBuf != NULL) {
-            ExFreePoolWithTag(txCtx->UsbBuf, MT7921U_POOL_TAG);
-            txCtx->UsbBuf = NULL;
-        }
+    if (DevCtx->TxEntries[0].Request != NULL) {
+        return STATUS_SUCCESS; /* PrepareHardware ran before */
     }
 
-    WdfObjectDelete(Request);
+    for (ULONG i = 0; i < MT7921U_TX_ENTRIES; i++) {
+        PMT7921U_TX_ENTRY entry = &DevCtx->TxEntries[i];
+        WDF_OBJECT_ATTRIBUTES attrs;
+        WDFREQUEST request;
+        PVOID buffer;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+        attrs.ParentObject = DevCtx->UsbDevice;
+        NTSTATUS status = WdfRequestCreate(
+            &attrs, WdfUsbTargetPipeGetIoTarget(DevCtx->OutPipes[MT_EP_OUT_AC_BE]), &request);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        attrs.ParentObject = request;
+        status = WdfMemoryCreate(&attrs, NonPagedPoolNx, MT7921U_POOL_TAG, bufLen, &entry->Memory, &buffer);
+        if (!NT_SUCCESS(status)) {
+            WdfObjectDelete(request);
+            return status;
+        }
+        entry->DeviceCtx = DevCtx;
+        entry->Buffer = (uint8_t *)buffer;
+        entry->Request = request;
+        PushEntryList(&DevCtx->TxFree, &entry->Link);
+        DevCtx->TxFreeCount++;
+    }
+    return STATUS_SUCCESS;
+}
+
+static PMT7921U_TX_ENTRY
+Mt7921uTxEntryTake(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&DevCtx->TxLock, &oldIrql);
+    PSINGLE_LIST_ENTRY link = PopEntryList(&DevCtx->TxFree);
+    if (link != NULL) {
+        DevCtx->TxFreeCount--;
+    }
+    KeReleaseSpinLock(&DevCtx->TxLock, oldIrql);
+    return (link != NULL) ? CONTAINING_RECORD(link, MT7921U_TX_ENTRY, Link) : NULL;
+}
+
+static VOID
+Mt7921uTxEntryReturn(
+    _In_ PMT7921U_TX_ENTRY Entry
+)
+{
+    PMT7921U_DEVICE_CONTEXT devCtx = Entry->DeviceCtx;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&devCtx->TxLock, &oldIrql);
+    PushEntryList(&devCtx->TxFree, &Entry->Link);
+    devCtx->TxFreeCount++;
+
+    /*
+     * Wake the queues that wait for a free entry. The lock keeps a queue from being cancelled in
+     * between; the notification itself only signals the queue's execution context.
+     */
+    for (ULONG i = 0; i < MT7921U_MAX_TX_QUEUES; i++) {
+        NETPACKETQUEUE queue = devCtx->TxQueues[i];
+        if (queue != NULL && Mt7921uGetTxQueueContext(queue)->NotificationEnabled) {
+            Mt7921uGetTxQueueContext(queue)->NotificationEnabled = FALSE;
+            NetTxQueueNotifyMoreCompletedPacketsAvailable(queue);
+        }
+    }
+    KeReleaseSpinLock(&devCtx->TxLock, oldIrql);
+}
+
+_Use_decl_annotations_
+static VOID
+Mt7921uEvtDataTxComplete(
+    WDFREQUEST Request,
+    WDFIOTARGET Target,
+    PWDF_REQUEST_COMPLETION_PARAMS Params,
+    WDFCONTEXT Context
+)
+{
+    PMT7921U_TX_ENTRY entry = (PMT7921U_TX_ENTRY)Context;
+
+    UNREFERENCED_PARAMETER(Request);
+    UNREFERENCED_PARAMETER(Target);
+
+    if (!NT_SUCCESS(Params->IoStatus.Status)) {
+        Mt7921uStatAdd(&entry->DeviceCtx->Stats.tx_errors, 1u);
+    }
+    Mt7921uTxEntryReturn(entry);
 }
 
 static NTSTATUS
-Mt7921uSubmitAsyncBulkTx(
-    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+Mt7921uTxEntrySend(
+    _In_ PMT7921U_TX_ENTRY Entry,
     _In_ mt_usb_out_ep_t Ep,
-    _In_reads_bytes_(UsbLen) uint8_t *UsbBuf,
     _In_ size_t UsbLen
 )
 {
-    WDF_OBJECT_ATTRIBUTES reqAttrs;
-    WDFREQUEST req = NULL;
-    WDFMEMORY mem = NULL;
-    PMT7921U_ASYNC_TX_CONTEXT txCtx;
-    NTSTATUS status;
+    WDFUSBPIPE pipe = Entry->DeviceCtx->OutPipes[Ep];
+    WDF_REQUEST_REUSE_PARAMS reuse;
+    WDFMEMORY_OFFSET range;
 
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&reqAttrs, MT7921U_ASYNC_TX_CONTEXT);
-    status = WdfRequestCreate(&reqAttrs, WdfUsbTargetPipeGetIoTarget(DevCtx->OutPipes[Ep]), &req);
+    WDF_REQUEST_REUSE_PARAMS_INIT(&reuse, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
+    NTSTATUS status = WdfRequestReuse(Entry->Request, &reuse);
     if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(UsbBuf, MT7921U_POOL_TAG);
         return status;
     }
-
-    txCtx = Mt7921uGetAsyncTxContext(req);
-    txCtx->DeviceCtx = DevCtx;
-    txCtx->UsbBuf = UsbBuf;
-
-    WDF_OBJECT_ATTRIBUTES memAttrs;
-    WDF_OBJECT_ATTRIBUTES_INIT(&memAttrs);
-    memAttrs.ParentObject = req;
-    status = WdfMemoryCreatePreallocated(&memAttrs, UsbBuf, UsbLen, &mem);
+    range.BufferOffset = 0;
+    range.BufferLength = UsbLen;
+    status = WdfUsbTargetPipeFormatRequestForWrite(pipe, Entry->Request, Entry->Memory, &range);
     if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(UsbBuf, MT7921U_POOL_TAG);
-        WdfObjectDelete(req);
         return status;
     }
-
-    status = WdfUsbTargetPipeFormatRequestForWrite(DevCtx->OutPipes[Ep], req, mem, NULL);
-    if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(UsbBuf, MT7921U_POOL_TAG);
-        WdfObjectDelete(req);
-        return status;
+    WdfRequestSetCompletionRoutine(Entry->Request, Mt7921uEvtDataTxComplete, Entry);
+    if (!WdfRequestSend(Entry->Request, WdfUsbTargetPipeGetIoTarget(pipe), WDF_NO_SEND_OPTIONS)) {
+        status = WdfRequestGetStatus(Entry->Request);
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
     }
-
-    WdfRequestSetCompletionRoutine(req, Mt7921uEvtAsyncDataTxComplete, txCtx);
-    if (!WdfRequestSend(req, WdfUsbTargetPipeGetIoTarget(DevCtx->OutPipes[Ep]), WDF_NO_SEND_OPTIONS)) {
-        status = WdfRequestGetStatus(req);
-        ExFreePoolWithTag(UsbBuf, MT7921U_POOL_TAG);
-        WdfObjectDelete(req);
-        return status;
-    }
-
     return STATUS_SUCCESS;
+}
+
+/* Copy one packet behind the headroom of `Buffer`. Returns 0 if it does not fit. */
+static size_t
+Mt7921uTxGatherPacket(
+    _In_ PMT7921U_TXQ_CONTEXT QueueCtx,
+    _In_ const NET_PACKET *Packet,
+    _In_ NET_RING *FragmentRing,
+    _Out_writes_bytes_(MT_DATAPATH_MAX_FRAME_LEN) uint8_t *Buffer
+)
+{
+    size_t total = 0;
+
+    for (UINT32 i = 0; i < Packet->FragmentCount; i++) {
+        const UINT32 index = (Packet->FragmentIndex + i) & FragmentRing->ElementIndexMask;
+        const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(FragmentRing, index);
+        const NET_FRAGMENT_VIRTUAL_ADDRESS *va =
+            NetExtensionGetFragmentVirtualAddress(&QueueCtx->VirtualAddressExtension, index);
+        const size_t len = (size_t)frag->ValidLength;
+
+        if (va->VirtualAddress == NULL || len > MT_DATAPATH_MAX_FRAME_LEN - total) {
+            return 0;
+        }
+        RtlCopyMemory(Buffer + total, (const uint8_t *)va->VirtualAddress + frag->Offset, len);
+        total += len;
+    }
+    return (total >= MT_ETH_HDR_LEN) ? total : 0;
+}
+
+/* Returns FALSE when the packet has to wait for a free entry. */
+static BOOLEAN
+Mt7921uTxPacket(
+    _In_ PMT7921U_TXQ_CONTEXT QueueCtx,
+    _In_ UINT32 PacketIndex,
+    _In_ const NET_PACKET *Packet,
+    _In_ NET_RING *FragmentRing
+)
+{
+    PMT7921U_DEVICE_CONTEXT devCtx = QueueCtx->DeviceCtx;
+
+    if (!devCtx->TxLinkUp) {
+        Mt7921uStatAdd(&devCtx->Stats.tx_errors, 1u);
+        return TRUE;
+    }
+
+    PMT7921U_TX_ENTRY entry = Mt7921uTxEntryTake(devCtx);
+    if (entry == NULL) {
+        return FALSE;
+    }
+
+    uint8_t *eth = entry->Buffer + MT_USB_TX_HEADROOM;
+    const size_t ethLen = Mt7921uTxGatherPacket(QueueCtx, Packet, FragmentRing, eth);
+    BOOLEAN send = ethLen != 0;
+
+    if (send) {
+        UINT8 exemption = DOT11_EXEMPT_NO_EXEMPTION;
+        if (QueueCtx->ExemptionExtension.Enabled) {
+            exemption = (UINT8)WifiExtensionGetExemptionAction(&QueueCtx->ExemptionExtension, PacketIndex)->ExemptionAction;
+        }
+
+        mt7921u_data_tx_opts_t opts;
+        RtlZeroMemory(&opts, sizeof(opts));
+        opts.wlan_idx = MT_MLME_PEER_WCID;
+        opts.tid = QueueCtx->Tid;
+        opts.qos = devCtx->TxQos != FALSE;
+        opts.protect = devCtx->TxProtect && exemption != DOT11_EXEMPT_ALWAYS;
+        opts.hw_amsdu = devCtx->TxHwAmsdu && opts.protect == (devCtx->TxNeedKey != FALSE);
+
+        /* On an encrypted network only the key handshake may leave before there is a key. */
+        if (devCtx->TxNeedKey && !devCtx->TxProtect && exemption == DOT11_EXEMPT_NO_EXEMPTION &&
+            mt_get_be16(eth + 12) != MT_ETH_TYPE_EAPOL) {
+            send = FALSE;
+        }
+
+        size_t usbLen = 0;
+        mt_usb_out_ep_t ep = MT_EP_OUT_AC_BE;
+        const BOOLEAN multicast = (eth[0] & 1u) != 0u;
+        send = send &&
+               mt7921u_finish_usb_data_tx(entry->Buffer, mt7921u_usb_tx_size(MT_DATAPATH_MAX_FRAME_LEN), ethLen,
+                                          &opts, &usbLen, &ep) == MT_OK &&
+               NT_SUCCESS(Mt7921uTxEntrySend(entry, ep, usbLen));
+        if (send) {
+            /* The entry now belongs to its completion routine. */
+            Mt7921uStatAdd(&devCtx->Stats.tx_packets, 1u);
+            Mt7921uStatAdd(&devCtx->Stats.tx_bytes, ethLen);
+            if (multicast) {
+                Mt7921uStatAdd(&devCtx->Stats.tx_multicast, 1u);
+            }
+        }
+    }
+    if (!send) {
+        Mt7921uStatAdd(&devCtx->Stats.tx_errors, 1u);
+        Mt7921uTxEntryReturn(entry);
+    }
+    return TRUE;
 }
 
 _Use_decl_annotations_
@@ -121,66 +273,19 @@ Mt7921uEvtTxQueueAdvance(
 )
 {
     PMT7921U_TXQ_CONTEXT qCtx = Mt7921uGetTxQueueContext(TxQueue);
-    PMT7921U_DEVICE_CONTEXT devCtx = qCtx->DeviceCtx;
     NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(TxQueue);
     NET_RING *pktRing = rings->Rings[NetRingTypePacket];
     NET_RING *fragRing = rings->Rings[NetRingTypeFragment];
 
-    uint8_t linearFrame[MT_DATAPATH_MAX_FRAME_LEN];
-
     while (pktRing->BeginIndex != pktRing->EndIndex) {
         NET_PACKET *pkt = NetRingGetPacketAtIndex(pktRing, pktRing->BeginIndex);
-        size_t totalLen = 0u;
-        BOOLEAN drop = pkt->Ignore ? TRUE : FALSE;
 
-        for (UINT32 i = 0u; i < pkt->FragmentCount; i++) {
-            UINT32 fIdx = (pkt->FragmentIndex + i) & fragRing->ElementIndexMask;
-            NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fragRing, fIdx);
-            NET_FRAGMENT_VIRTUAL_ADDRESS const *va =
-                NetExtensionGetFragmentVirtualAddress(&qCtx->VirtualAddressExtension, fIdx);
-
-            if (va == NULL || va->VirtualAddress == NULL ||
-                totalLen + frag->ValidLength > sizeof(linearFrame)) {
-                drop = TRUE;
-                break;
+        if (!pkt->Ignore) {
+            if (!Mt7921uTxPacket(qCtx, pktRing->BeginIndex, pkt, fragRing)) {
+                break; /* a completed transfer triggers the next call */
             }
-            RtlCopyMemory(linearFrame + totalLen, (const uint8_t *)va->VirtualAddress + frag->Offset, frag->ValidLength);
-            totalLen += frag->ValidLength;
+            fragRing->BeginIndex = (pkt->FragmentIndex + pkt->FragmentCount) & fragRing->ElementIndexMask;
         }
-
-        if (!drop && totalLen >= MT_ETH_HDR_LEN) {
-            size_t usbCap = mt7921u_usb_calc_bulk_tx_size(MT_USB_TXD_SIZE + totalLen);
-            uint8_t *usbBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, usbCap, MT7921U_POOL_TAG);
-            if (usbBuf != NULL) {
-                mt7921u_data_tx_opts_t opts;
-                RtlZeroMemory(&opts, sizeof(opts));
-                opts.wlan_idx = MT_MLME_PEER_WCID;
-                opts.own_mac_idx = 0u;
-                opts.tid = qCtx->WmmTid;
-                opts.pid = ++qCtx->NextPid;
-                opts.link_encrypted = devCtx->Mlme.port_authorized;
-                opts.checksum_offload = true;
-                opts.exemptions = &devCtx->PrivacyExemptions;
-
-                size_t usbLen = 0u;
-                mt_usb_out_ep_t outEp = MT_EP_OUT_AC_BE;
-                if (mt7921u_build_usb_data_tx(linearFrame, totalLen, &opts, usbBuf, usbCap, &usbLen, &outEp) == MT_OK) {
-                    if (NT_SUCCESS(Mt7921uSubmitAsyncBulkTx(devCtx, outEp, usbBuf, usbLen))) {
-                        InterlockedIncrement64((volatile LONG64 *)&devCtx->Stats.tx_packets);
-                        InterlockedAdd64((volatile LONG64 *)&devCtx->Stats.tx_bytes, (LONG64)totalLen);
-                    } else {
-                        InterlockedIncrement64((volatile LONG64 *)&devCtx->Stats.tx_errors);
-                    }
-                } else {
-                    ExFreePoolWithTag(usbBuf, MT7921U_POOL_TAG);
-                    InterlockedIncrement64((volatile LONG64 *)&devCtx->Stats.tx_errors);
-                }
-            } else {
-                InterlockedIncrement64((volatile LONG64 *)&devCtx->Stats.tx_errors);
-            }
-        }
-
-        fragRing->BeginIndex = (pkt->FragmentIndex + pkt->FragmentCount) & fragRing->ElementIndexMask;
         pktRing->BeginIndex = NetRingIncrementIndex(pktRing, pktRing->BeginIndex);
     }
 }
@@ -192,8 +297,20 @@ Mt7921uEvtTxQueueSetNotificationEnabled(
     BOOLEAN NotificationEnabled
 )
 {
-    UNREFERENCED_PARAMETER(TxQueue);
-    UNREFERENCED_PARAMETER(NotificationEnabled);
+    PMT7921U_TXQ_CONTEXT qCtx = Mt7921uGetTxQueueContext(TxQueue);
+    PMT7921U_DEVICE_CONTEXT devCtx = qCtx->DeviceCtx;
+    NET_RING *pktRing = NetTxQueueGetRingCollection(TxQueue)->Rings[NetRingTypePacket];
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&devCtx->TxLock, &oldIrql);
+    /* An entry may have come back after the last Advance call found none. */
+    if (NotificationEnabled && devCtx->TxFreeCount > 0 && pktRing->BeginIndex != pktRing->EndIndex) {
+        qCtx->NotificationEnabled = FALSE;
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(TxQueue);
+    } else {
+        qCtx->NotificationEnabled = NotificationEnabled;
+    }
+    KeReleaseSpinLock(&devCtx->TxLock, oldIrql);
 }
 
 _Use_decl_annotations_
@@ -202,12 +319,373 @@ Mt7921uEvtTxQueueCancel(
     NETPACKETQUEUE TxQueue
 )
 {
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetTxQueueContext(TxQueue)->DeviceCtx;
     NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(TxQueue);
-    NET_RING *pktRing = rings->Rings[NetRingTypePacket];
-    NET_RING *fragRing = rings->Rings[NetRingTypeFragment];
+    KIRQL oldIrql;
 
-    pktRing->BeginIndex = pktRing->EndIndex;
-    fragRing->BeginIndex = fragRing->EndIndex;
+    KeAcquireSpinLock(&devCtx->TxLock, &oldIrql);
+    for (ULONG i = 0; i < MT7921U_MAX_TX_QUEUES; i++) {
+        if (devCtx->TxQueues[i] == TxQueue) {
+            devCtx->TxQueues[i] = NULL;
+        }
+    }
+    KeReleaseSpinLock(&devCtx->TxLock, oldIrql);
+
+    /* Packets are copied before they are sent, so the rings can be handed back at once. */
+    rings->Rings[NetRingTypePacket]->BeginIndex = rings->Rings[NetRingTypePacket]->EndIndex;
+    rings->Rings[NetRingTypeFragment]->BeginIndex = rings->Rings[NetRingTypeFragment]->EndIndex;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uEvtAdapterCreateTxQueue(
+    NETADAPTER Adapter,
+    NETTXQUEUE_INIT *TxQueueInit
+)
+{
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetAdapterContext(Adapter)->DeviceCtx;
+    NET_PACKET_QUEUE_CONFIG config;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    NETPACKETQUEUE queue = NULL;
+    NET_EXTENSION_QUERY query;
+    KIRQL oldIrql;
+
+    NET_PACKET_QUEUE_CONFIG_INIT(
+        &config, Mt7921uEvtTxQueueAdvance, Mt7921uEvtTxQueueSetNotificationEnabled, Mt7921uEvtTxQueueCancel);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MT7921U_TXQ_CONTEXT);
+    NTSTATUS status = NetTxQueueCreate(TxQueueInit, &attrs, &config, &queue);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    PMT7921U_TXQ_CONTEXT qCtx = Mt7921uGetTxQueueContext(queue);
+    qCtx->DeviceCtx = devCtx;
+    qCtx->Tid = (uint8_t)(WifiTxQueueGetDemuxWmmInfo(queue) & 0x07u);
+
+    NET_EXTENSION_QUERY_INIT(&query, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+                             NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
+    NetTxQueueGetExtension(queue, &query, &qCtx->VirtualAddressExtension);
+    NET_EXTENSION_QUERY_INIT(&query, NET_PACKET_EXTENSION_WIFI_EXEMPTION_ACTION_NAME,
+                             NET_PACKET_EXTENSION_WIFI_EXEMPTION_ACTION_VERSION_1, NetExtensionTypePacket);
+    NetTxQueueGetExtension(queue, &query, &qCtx->ExemptionExtension);
+
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    KeAcquireSpinLock(&devCtx->TxLock, &oldIrql);
+    for (ULONG i = 0; i < MT7921U_MAX_TX_QUEUES; i++) {
+        if (devCtx->TxQueues[i] == NULL) {
+            devCtx->TxQueues[i] = queue;
+            status = STATUS_SUCCESS;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&devCtx->TxLock, oldIrql);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Receive                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Tell the queue about buffered frames. RxLock held, which keeps the queue from being cancelled. */
+static VOID
+Mt7921uRxNotifyLocked(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    if (DevCtx->RxDeliver && DevCtx->RxNotificationEnabled && DevCtx->RxQueue != NULL && mt7921u_rx_pool_peek(DevCtx->RxPool) != NULL) {
+        DevCtx->RxNotificationEnabled = FALSE;
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(DevCtx->RxQueue);
+    }
+}
+
+/* Should the stack see this frame? RxLock held. */
+static BOOLEAN
+Mt7921uRxAcceptLocked(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ const mt7921u_rxd_info_t *Info,
+    _In_reads_bytes_(MT_ETH_HDR_LEN) const uint8_t *Eth
+)
+{
+    const BOOLEAN multicast = (Eth[0] & 1u) != 0u;
+
+    if (!multicast) {
+        if (!mt_mac_equal(Eth, DevCtx->RxOwnMac)) {
+            return FALSE;
+        }
+    } else {
+        if (mt_mac_equal(Eth + 6, DevCtx->RxOwnMac)) {
+            return FALSE; /* our own frame, repeated by the access point */
+        }
+        if (!mt_mac_is_broadcast(Eth) &&
+            (DevCtx->PacketFilterMask & MT_WDI_PKT_FILTER_MULTICAST) != 0u &&
+            (DevCtx->PacketFilterMask & (MT_WDI_PKT_FILTER_ALL_MULTICAST | MT_WDI_PKT_FILTER_PROMISCUOUS)) == 0u &&
+            !DevCtx->MulticastList.overflow) {
+            BOOLEAN listed = FALSE;
+            for (uint32_t i = 0; i < DevCtx->MulticastList.count && !listed; i++) {
+                listed = mt_mac_equal(Eth, DevCtx->MulticastList.addrs[i]);
+            }
+            if (!listed) {
+                return FALSE;
+            }
+        }
+    }
+
+    if (DevCtx->RxNeedKey && !Info->decrypted &&
+        !mt7921u_rx_accept_plaintext(mt_get_be16(Eth + 12), multicast != FALSE,
+                                     (multicast ? DevCtx->RxGroupKey : DevCtx->RxPairwiseKey) != FALSE,
+                                     &DevCtx->PrivacyExemptions)) {
+        Mt7921uStatAdd(&DevCtx->Stats.rx_decrypt_errors, 1u);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID
+Mt7921uOnRxData(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ const mt7921u_rxd_info_t *Info,
+    _In_reads_bytes_(Info->payload_len) const uint8_t *Payload
+)
+{
+    KIRQL oldIrql;
+    BOOLEAN holds = FALSE;
+
+    KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
+    mt7921u_rx_slot_t *slot = DevCtx->RxLinkUp ? mt7921u_rx_pool_alloc(DevCtx->RxPool) : NULL;
+    size_t len = 0;
+
+    if (slot == NULL) {
+        Mt7921uStatAdd(&DevCtx->Stats.rx_drops, 1u);
+    } else if (mt7921u_rx_to_ethernet(Payload, Info->payload_len, Info, slot->data, sizeof(slot->data), &len) != MT_OK ||
+               !Mt7921uRxAcceptLocked(DevCtx, Info, slot->data)) {
+        Mt7921uStatAdd(&DevCtx->Stats.rx_drops, 1u);
+        mt7921u_rx_pool_free(DevCtx->RxPool, slot);
+    } else {
+        const BOOLEAN multicast = (slot->data[0] & 1u) != 0u;
+
+        slot->len = (uint16_t)len;
+        slot->meta.is_multicast = multicast != FALSE;
+        slot->meta.tid = Info->tid & 7u;
+        slot->meta.seq = (uint16_t)(Info->seq_ctrl >> 4);
+        slot->meta.reorder = !multicast && Info->has_fc && (Info->frame_control & 0x0080u) != 0u; /* QoS data */
+        slot->meta.is_amsdu = Info->is_amsdu;
+        slot->meta.amsdu_first = Info->amsdu_first;
+        slot->meta.amsdu_last = Info->amsdu_last;
+        slot->meta.check_pn = Info->decrypted && Info->has_pn;
+        slot->meta.key_id = Info->key_id;
+        slot->meta.pn = Info->pn;
+        if (Info->decrypted) {
+            Mt7921uStatAdd(&DevCtx->Stats.rx_decrypt_ok, 1u);
+        }
+        mt7921u_rx_pool_input(DevCtx->RxPool, slot, Mt7921uNowMs());
+        Mt7921uRxNotifyLocked(DevCtx);
+        holds = mt7921u_rx_pool_holds(DevCtx->RxPool);
+    }
+    KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
+
+    if (holds) {
+        Mt7921uArmTick(DevCtx);
+    }
+}
+
+/* Beacons and probe responses go straight into the BSS cache: too many of them for the worker. */
+static VOID
+Mt7921uOnRxBeacon(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ const mt7921u_rxd_info_t *Info,
+    _In_reads_bytes_(Info->payload_len) const uint8_t *Frame
+)
+{
+    const mt_band_id_t band = Info->is_6ghz ? MT_BAND_6GHZ : (Info->is_5ghz ? MT_BAND_5GHZ : MT_BAND_2GHZ);
+    mt7921u_parsed_bss_t *bss = &DevCtx->Sta->ParsedBss;
+    LARGE_INTEGER now;
+    KIRQL oldIrql;
+
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&DevCtx->ScanLock, &oldIrql);
+    if (mt7921u_parse_mgmt_beacon_or_probe(Frame, Info->payload_len, band, Info->channel_num,
+                                           mt7921u_rxd_best_rssi(Info), bss) == MT_OK) {
+        bss->host_time_100ns = (uint64_t)now.QuadPart;
+        (void)mt7921u_bss_cache_upsert(&DevCtx->Sta->BssCache, bss);
+    }
+    KeReleaseSpinLock(&DevCtx->ScanLock, oldIrql);
+}
+
+_Use_decl_annotations_
+VOID
+Mt7921uOnRxPacket(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    const uint8_t *Raw,
+    size_t Len
+)
+{
+    mt7921u_rxd_info_t info;
+
+    if (mt7921u_parse_rxd(Raw, Len, &info) != MT_OK || info.payload_len == 0u) {
+        return;
+    }
+    if (info.fcs_error) {
+        Mt7921uStatAdd(&DevCtx->Stats.rx_fcs_errors, 1u);
+        return;
+    }
+    if (info.mic_error) {
+        Mt7921uStatAdd(&DevCtx->Stats.rx_decrypt_errors, 1u);
+        return;
+    }
+
+    const uint8_t *payload = Raw + info.payload_offset;
+    if (info.hdr_translated_8023) {
+        Mt7921uOnRxData(DevCtx, &info, payload);
+        return;
+    }
+    if (info.payload_len < MT_IEEE80211_MGMT_HDR_LEN) {
+        return;
+    }
+
+    const uint16_t fc = mt_get_le16(payload);
+    const uint32_t type = (uint32_t)(fc >> 2) & 3u;
+    const uint32_t subtype = (uint32_t)(fc >> 4) & 15u;
+    if (type == MT_IEEE80211_FTYPE_MGMT) {
+        if (subtype == MT_IEEE80211_STYPE_BEACON || subtype == MT_IEEE80211_STYPE_PROBE_RESP) {
+            Mt7921uOnRxBeacon(DevCtx, &info, payload);
+        } else {
+            Mt7921uQueueMgmtFrame(DevCtx, payload, info.payload_len, info.decrypted);
+        }
+    } else if (type == 2u && (subtype & 4u) == 0u) { /* data, but not a null frame */
+        Mt7921uOnRxData(DevCtx, &info, payload);
+    }
+}
+
+/*
+ * The association request is about to go out. From now on data is buffered, because a fast access
+ * point starts the key handshake long before the firmware has taken over the new station record.
+ */
+_Use_decl_annotations_
+VOID
+Mt7921uDatapathRxOpen(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    BOOLEAN NeedKey
+)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
+    if (!DevCtx->RxLinkUp) { /* a repeated request keeps what has arrived */
+        mt7921u_rx_pool_reset(DevCtx->RxPool);
+        RtlCopyMemory(DevCtx->RxOwnMac, DevCtx->MacAddr, 6);
+        DevCtx->RxPairwiseKey = FALSE;
+        DevCtx->RxGroupKey = FALSE;
+        DevCtx->RxNeedKey = NeedKey;
+        DevCtx->RxDeliver = FALSE;
+        DevCtx->RxLinkUp = TRUE;
+    }
+    KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
+}
+
+/* Associated: let the stack send. */
+_Use_decl_annotations_
+VOID
+Mt7921uDatapathTxOpen(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    BOOLEAN NeedKey,
+    BOOLEAN Qos,
+    BOOLEAN HwAmsdu
+)
+{
+    DevCtx->TxProtect = FALSE;
+    DevCtx->TxNeedKey = NeedKey;
+    DevCtx->TxQos = Qos;
+    DevCtx->TxHwAmsdu = HwAmsdu;
+    KeMemoryBarrier();
+    DevCtx->TxLinkUp = TRUE;
+}
+
+/* The OS has been told about the association: hand over the buffered frames. */
+_Use_decl_annotations_
+VOID
+Mt7921uDatapathDeliver(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
+    DevCtx->RxDeliver = DevCtx->RxLinkUp;
+    Mt7921uRxNotifyLocked(DevCtx);
+    KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
+}
+
+_Use_decl_annotations_
+VOID
+Mt7921uDatapathLinkDown(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    KIRQL oldIrql;
+
+    DevCtx->TxLinkUp = FALSE;
+    DevCtx->TxProtect = FALSE;
+
+    KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
+    DevCtx->RxLinkUp = FALSE;
+    DevCtx->RxDeliver = FALSE;
+    DevCtx->RxPairwiseKey = FALSE;
+    DevCtx->RxGroupKey = FALSE;
+    mt7921u_rx_pool_reset(DevCtx->RxPool);
+    KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
+}
+
+/* Follow an installed or deleted data key: replay counters, and what may stay unencrypted. */
+_Use_decl_annotations_
+VOID
+Mt7921uDatapathSetKey(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    const mt7921u_cipher_key_params_t *Key
+)
+{
+    uint64_t rsc = 0;
+    KIRQL oldIrql;
+
+    for (int i = 5; i >= 0 && Key->has_rsc; i--) {
+        rsc = (rsc << 8) | Key->rsc[i];
+    }
+
+    KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
+    if (Key->key_type == MT_KEY_PAIRWISE) {
+        if (Key->is_install) {
+            mt7921u_rx_pool_set_pairwise_key(DevCtx->RxPool, rsc);
+        }
+        DevCtx->RxPairwiseKey = Key->is_install ? TRUE : FALSE;
+    } else if (Key->key_type == MT_KEY_GROUP && Key->is_install) {
+        mt7921u_rx_pool_set_group_key(DevCtx->RxPool, Key->key_id, rsc);
+        DevCtx->RxGroupKey = TRUE; /* stays set while any of the group keys may be in use */
+    }
+    KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
+
+    if (Key->key_type == MT_KEY_PAIRWISE) {
+        DevCtx->TxProtect = Key->is_install ? TRUE : FALSE;
+    }
+}
+
+/* Release frames that waited too long for a missing predecessor. */
+_Use_decl_annotations_
+VOID
+Mt7921uRxTick(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
+    if (mt7921u_rx_pool_tick(DevCtx->RxPool, Mt7921uNowMs())) {
+        Mt7921uRxNotifyLocked(DevCtx);
+    }
+    const BOOLEAN holds = mt7921u_rx_pool_holds(DevCtx->RxPool);
+    KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
+
+    if (holds) {
+        Mt7921uArmTick(DevCtx);
+    }
 }
 
 _Use_decl_annotations_
@@ -221,46 +699,45 @@ Mt7921uEvtRxQueueAdvance(
     NET_RING_COLLECTION const *rings = NetRxQueueGetRingCollection(RxQueue);
     NET_RING *pktRing = rings->Rings[NetRingTypePacket];
     NET_RING *fragRing = rings->Rings[NetRingTypeFragment];
+    const mt7921u_rx_slot_t *slot;
     KIRQL oldIrql;
 
-    while (pktRing->BeginIndex != pktRing->EndIndex) {
-        UINT32 fIdx = fragRing->BeginIndex;
-        NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fragRing, fIdx);
-        NET_FRAGMENT_VIRTUAL_ADDRESS const *va =
-            NetExtensionGetFragmentVirtualAddress(&qCtx->VirtualAddressExtension, fIdx);
+    KeAcquireSpinLock(&devCtx->RxLock, &oldIrql);
+    while (devCtx->RxDeliver && pktRing->BeginIndex != pktRing->EndIndex && fragRing->BeginIndex != fragRing->EndIndex &&
+           (slot = mt7921u_rx_pool_peek(devCtx->RxPool)) != NULL) {
+        const UINT32 fragIndex = fragRing->BeginIndex;
+        NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fragRing, fragIndex);
+        const NET_FRAGMENT_VIRTUAL_ADDRESS *va =
+            NetExtensionGetFragmentVirtualAddress(&qCtx->VirtualAddressExtension, fragIndex);
 
-        if (va == NULL || va->VirtualAddress == NULL) {
-            break;
-        }
-
-        size_t rxLen = 0u;
-        mt_status_t popSt;
-        KeAcquireSpinLock(&devCtx->RxRingLock, &oldIrql);
-        popSt = mt7921u_rx_ring_pop(
-            &devCtx->RxStagingRing,
-            (uint8_t *)va->VirtualAddress + frag->Offset,
-            (size_t)(frag->Capacity - frag->Offset),
-            &rxLen
-        );
-        KeReleaseSpinLock(&devCtx->RxRingLock, oldIrql);
-
-        if (popSt != MT_OK) {
-            break;
+        if (va->VirtualAddress == NULL || slot->len > frag->Capacity) {
+            /* Waiting would not make the frame fit, and would block everything behind it. */
+            Mt7921uStatAdd(&devCtx->Stats.rx_drops, 1u);
+            mt7921u_rx_pool_pop(devCtx->RxPool);
+            continue;
         }
 
         NET_PACKET *pkt = NetRingGetPacketAtIndex(pktRing, pktRing->BeginIndex);
-        frag->ValidLength = (UINT64)rxLen;
-        pkt->FragmentIndex = fIdx;
-        pkt->FragmentCount = 1u;
+        RtlCopyMemory(va->VirtualAddress, slot->data, slot->len);
+        frag->Offset = 0;
+        frag->ValidLength = slot->len;
+        RtlZeroMemory(&pkt->Layout, sizeof(pkt->Layout));
         pkt->Layout.Layer2Type = NetPacketLayer2TypeEthernet;
         pkt->Layout.Layer2HeaderLength = MT_ETH_HDR_LEN;
+        pkt->FragmentIndex = fragIndex;
+        pkt->FragmentCount = 1;
 
+        Mt7921uStatAdd(&devCtx->Stats.rx_packets, 1u);
+        Mt7921uStatAdd(&devCtx->Stats.rx_bytes, slot->len);
+        if ((slot->data[0] & 1u) != 0u) {
+            Mt7921uStatAdd(&devCtx->Stats.rx_multicast, 1u);
+        }
+
+        mt7921u_rx_pool_pop(devCtx->RxPool);
         fragRing->BeginIndex = NetRingIncrementIndex(fragRing, fragRing->BeginIndex);
         pktRing->BeginIndex = NetRingIncrementIndex(pktRing, pktRing->BeginIndex);
-
-        InterlockedIncrement64((volatile LONG64 *)&devCtx->Stats.rx_packets);
-        InterlockedAdd64((volatile LONG64 *)&devCtx->Stats.rx_bytes, (LONG64)rxLen);
     }
+    KeReleaseSpinLock(&devCtx->RxLock, oldIrql);
 }
 
 _Use_decl_annotations_
@@ -270,19 +747,13 @@ Mt7921uEvtRxQueueSetNotificationEnabled(
     BOOLEAN NotificationEnabled
 )
 {
-    PMT7921U_RXQ_CONTEXT qCtx = Mt7921uGetRxQueueContext(RxQueue);
-    PMT7921U_DEVICE_CONTEXT devCtx = qCtx->DeviceCtx;
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetRxQueueContext(RxQueue)->DeviceCtx;
     KIRQL oldIrql;
-    BOOLEAN hasBuffered = FALSE;
 
-    KeAcquireSpinLock(&devCtx->RxRingLock, &oldIrql);
+    KeAcquireSpinLock(&devCtx->RxLock, &oldIrql);
     devCtx->RxNotificationEnabled = NotificationEnabled;
-    hasBuffered = (mt7921u_rx_ring_count(&devCtx->RxStagingRing) > 0u);
-    KeReleaseSpinLock(&devCtx->RxRingLock, oldIrql);
-
-    if (NotificationEnabled && hasBuffered) {
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(RxQueue);
-    }
+    Mt7921uRxNotifyLocked(devCtx); /* frames that arrived since the last Advance call */
+    KeReleaseSpinLock(&devCtx->RxLock, oldIrql);
 }
 
 _Use_decl_annotations_
@@ -291,64 +762,24 @@ Mt7921uEvtRxQueueCancel(
     NETPACKETQUEUE RxQueue
 )
 {
-    PMT7921U_RXQ_CONTEXT qCtx = Mt7921uGetRxQueueContext(RxQueue);
-    PMT7921U_DEVICE_CONTEXT devCtx = qCtx->DeviceCtx;
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetRxQueueContext(RxQueue)->DeviceCtx;
     NET_RING_COLLECTION const *rings = NetRxQueueGetRingCollection(RxQueue);
     NET_RING *pktRing = rings->Rings[NetRingTypePacket];
     NET_RING *fragRing = rings->Rings[NetRingTypeFragment];
     KIRQL oldIrql;
 
-    KeAcquireSpinLock(&devCtx->RxRingLock, &oldIrql);
-    devCtx->RxQueue = NULL;
-    devCtx->RxNotificationEnabled = FALSE;
-    mt7921u_rx_ring_init(&devCtx->RxStagingRing);
-    KeReleaseSpinLock(&devCtx->RxRingLock, oldIrql);
+    KeAcquireSpinLock(&devCtx->RxLock, &oldIrql);
+    if (devCtx->RxQueue == RxQueue) {
+        devCtx->RxQueue = NULL;
+        devCtx->RxNotificationEnabled = FALSE;
+    }
+    KeReleaseSpinLock(&devCtx->RxLock, oldIrql);
 
     while (pktRing->BeginIndex != pktRing->EndIndex) {
-        NET_PACKET *pkt = NetRingGetPacketAtIndex(pktRing, pktRing->BeginIndex);
-        pkt->Ignore = 1;
+        NetRingGetPacketAtIndex(pktRing, pktRing->BeginIndex)->Ignore = 1;
         pktRing->BeginIndex = NetRingIncrementIndex(pktRing, pktRing->BeginIndex);
     }
     fragRing->BeginIndex = fragRing->EndIndex;
-}
-
-_Use_decl_annotations_
-NTSTATUS
-Mt7921uEvtAdapterCreateTxQueue(
-    NETADAPTER Adapter,
-    NETTXQUEUE_INIT *TxQueueInit
-)
-{
-    PMT7921U_ADAPTER_CONTEXT adapterCtx = Mt7921uGetAdapterContext(Adapter);
-    NET_PACKET_QUEUE_CONFIG txConfig;
-    WDF_OBJECT_ATTRIBUTES attrs;
-    NETPACKETQUEUE txQueue = NULL;
-    PMT7921U_TXQ_CONTEXT qCtx;
-    NTSTATUS status;
-
-    NET_PACKET_QUEUE_CONFIG_INIT(
-        &txConfig,
-        Mt7921uEvtTxQueueAdvance,
-        Mt7921uEvtTxQueueSetNotificationEnabled,
-        Mt7921uEvtTxQueueCancel
-    );
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MT7921U_TXQ_CONTEXT);
-    status = NetTxQueueCreate(TxQueueInit, &attrs, &txConfig, &txQueue);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    qCtx = Mt7921uGetTxQueueContext(txQueue);
-    RtlZeroMemory(qCtx, sizeof(*qCtx));
-    qCtx->DeviceCtx = adapterCtx->DeviceCtx;
-    qCtx->WmmTid = (uint8_t)(WifiTxQueueGetDemux80211WmmInfo(txQueue) & 0x07u);
-
-    NET_EXTENSION_QUERY extQuery;
-    NET_EXTENSION_QUERY_INIT(&extQuery, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
-                             NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
-    NetTxQueueGetExtension(txQueue, &extQuery, &qCtx->VirtualAddressExtension);
-    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -358,68 +789,30 @@ Mt7921uEvtAdapterCreateRxQueue(
     NETRXQUEUE_INIT *RxQueueInit
 )
 {
-    PMT7921U_ADAPTER_CONTEXT adapterCtx = Mt7921uGetAdapterContext(Adapter);
-    PMT7921U_DEVICE_CONTEXT devCtx = adapterCtx->DeviceCtx;
-    NET_PACKET_QUEUE_CONFIG rxConfig;
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetAdapterContext(Adapter)->DeviceCtx;
+    NET_PACKET_QUEUE_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attrs;
-    NETPACKETQUEUE rxQueue = NULL;
-    PMT7921U_RXQ_CONTEXT qCtx;
+    NETPACKETQUEUE queue = NULL;
+    NET_EXTENSION_QUERY query;
     KIRQL oldIrql;
-    NTSTATUS status;
 
     NET_PACKET_QUEUE_CONFIG_INIT(
-        &rxConfig,
-        Mt7921uEvtRxQueueAdvance,
-        Mt7921uEvtRxQueueSetNotificationEnabled,
-        Mt7921uEvtRxQueueCancel
-    );
-
+        &config, Mt7921uEvtRxQueueAdvance, Mt7921uEvtRxQueueSetNotificationEnabled, Mt7921uEvtRxQueueCancel);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MT7921U_RXQ_CONTEXT);
-    status = NetRxQueueCreate(RxQueueInit, &attrs, &rxConfig, &rxQueue);
+    NTSTATUS status = NetRxQueueCreate(RxQueueInit, &attrs, &config, &queue);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    qCtx = Mt7921uGetRxQueueContext(rxQueue);
-    RtlZeroMemory(qCtx, sizeof(*qCtx));
+    PMT7921U_RXQ_CONTEXT qCtx = Mt7921uGetRxQueueContext(queue);
     qCtx->DeviceCtx = devCtx;
-
-    NET_EXTENSION_QUERY extQuery;
-    NET_EXTENSION_QUERY_INIT(&extQuery, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+    NET_EXTENSION_QUERY_INIT(&query, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
                              NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
-    NetRxQueueGetExtension(rxQueue, &extQuery, &qCtx->VirtualAddressExtension);
+    NetRxQueueGetExtension(queue, &query, &qCtx->VirtualAddressExtension);
 
-    KeAcquireSpinLock(&devCtx->RxRingLock, &oldIrql);
-    devCtx->RxQueue = rxQueue;
-    KeReleaseSpinLock(&devCtx->RxRingLock, oldIrql);
-
+    KeAcquireSpinLock(&devCtx->RxLock, &oldIrql);
+    devCtx->RxQueue = queue;
+    devCtx->RxNotificationEnabled = FALSE;
+    KeReleaseSpinLock(&devCtx->RxLock, oldIrql);
     return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-VOID
-Mt7921uOnRxDataFrame8023(
-    PMT7921U_DEVICE_CONTEXT DevCtx,
-    const uint8_t *Frame,
-    size_t FrameLen
-)
-{
-    KIRQL oldIrql;
-    NETPACKETQUEUE rxQueue = NULL;
-    BOOLEAN notify = FALSE;
-
-    KeAcquireSpinLock(&DevCtx->RxRingLock, &oldIrql);
-    if (mt7921u_rx_ring_push(&DevCtx->RxStagingRing, Frame, FrameLen) == MT_OK) {
-        if (DevCtx->RxQueue != NULL && DevCtx->RxNotificationEnabled) {
-            rxQueue = DevCtx->RxQueue;
-            notify = TRUE;
-        }
-    } else {
-        InterlockedIncrement64((volatile LONG64 *)&DevCtx->Stats.rx_drops);
-    }
-    KeReleaseSpinLock(&DevCtx->RxRingLock, oldIrql);
-
-    if (notify && rxQueue != NULL) {
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(rxQueue);
-    }
 }

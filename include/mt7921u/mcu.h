@@ -99,14 +99,9 @@ enum {
     MT_MCU_EXT_CMD_THERMAL_CTRL      = 0x2c,
     MT_MCU_EXT_CMD_WTBL_UPDATE       = 0x32,
     MT_MCU_EXT_CMD_MAC_INIT_CTRL     = 0x46,
-    MT_MCU_EXT_CMD_RX_HDR_TRANS      = 0x47
-};
-
-/* Radio LED / power control actions (MCU_EXT_CMD_ID_RADIO_ON_OFF_CTRL) */
-enum {
-    MT_EXT_CMD_RADIO_LED_CTRL_ENABLE = 0x01,
-    MT_EXT_CMD_RADIO_ON_LED          = 0x02,
-    MT_EXT_CMD_RADIO_OFF_LED         = 0x03
+    MT_MCU_EXT_CMD_PROTECT_CTRL      = 0x3e,
+    MT_MCU_EXT_CMD_RX_HDR_TRANS      = 0x47,
+    MT_MCU_EXT_CMD_SET_RX_PATH       = 0x4e
 };
 
 /* EEPROM buffer mode constants */
@@ -130,9 +125,13 @@ enum {
 
 /* RX filter bit operation codes */
 enum {
-    MT_RX_FILTER_BIT_CLR = 0,
-    MT_RX_FILTER_BIT_SET = 1
+    MT_RX_FILTER_BIT_NONE = 0,
+    MT_RX_FILTER_BIT_SET  = 1,
+    MT_RX_FILTER_BIT_CLR  = 2
 };
+
+/* MT_WF_RFCR: beacons of other BSSes never reach the host, so beacon loss is detected in firmware */
+#define MT_WF_RFCR_DROP_OTHER_BEACON      MT_BIT(11)
 
 /* Unified DEV_INFO / BSS_INFO / STA_REC TLV tags & cipher IDs */
 enum {
@@ -140,15 +139,51 @@ enum {
 };
 
 enum {
-    MT_UNI_BSS_INFO_BASIC = 0,
-    MT_UNI_BSS_INFO_QBSS  = 15
+    MT_UNI_BSS_INFO_BASIC     = 0,
+    MT_UNI_BSS_INFO_RLM       = 2,
+    MT_UNI_BSS_INFO_BSS_COLOR = 4,
+    MT_UNI_BSS_INFO_HE_BASIC  = 5,
+    MT_UNI_BSS_INFO_QBSS      = 15,
+    MT_UNI_BSS_INFO_BCNFT     = 22
 };
 
 enum {
-    MT_STA_REC_BASIC  = 0,
-    MT_STA_REC_BA     = 6,
-    MT_STA_REC_STATE  = 7,
-    MT_STA_REC_KEY_V2 = 17
+    MT_STA_REC_BASIC    = 0x00,
+    MT_STA_REC_RA       = 0x01,
+    MT_STA_REC_BA       = 0x06,
+    MT_STA_REC_STATE    = 0x07,
+    MT_STA_REC_HT       = 0x09,
+    MT_STA_REC_VHT      = 0x0a,
+    MT_STA_REC_WTBL     = 0x0d,
+    MT_STA_REC_HE       = 0x0e,
+    MT_STA_REC_HW_AMSDU = 0x0f,
+    MT_STA_REC_KEY_V2   = 0x11,
+    MT_STA_REC_PHY      = 0x15,
+    MT_STA_REC_HE_6G    = 0x17,
+    MT_STA_REC_HE_V2    = 0x19
+};
+
+/* Nested WTBL TLVs inside MT_STA_REC_WTBL */
+enum {
+    MT_WTBL_GENERIC   = 0,
+    MT_WTBL_RX        = 1,
+    MT_WTBL_HT        = 2,
+    MT_WTBL_VHT       = 3,
+    MT_WTBL_HDR_TRANS = 6,
+    MT_WTBL_BA        = 8,
+    MT_WTBL_SMPS      = 13
+};
+
+enum {
+    MT_WTBL_RESET_AND_SET = 1,
+    MT_WTBL_SET           = 2
+};
+
+/* STA_REC_STATE values */
+enum {
+    MT_STA_STATE_NONE  = 0,
+    MT_STA_STATE_AUTH  = 1,
+    MT_STA_STATE_ASSOC = 2
 };
 
 enum {
@@ -169,6 +204,8 @@ enum {
 };
 
 #define MT_CONNECTION_INFRA_STA           (MT_BIT(0) | MT_BIT(16))
+#define MT_CONNECTION_INFRA_AP            (MT_BIT(1) | MT_BIT(16))
+#define MT_CONNECTION_INFRA_BC            (MT_BIT(5) | MT_BIT(16))
 
 enum {
     MT_MCU_CIPHER_NONE         = 0,
@@ -208,10 +245,15 @@ enum {
 enum {
     MT_MCU_EVENT_GENERIC         = 0x01,
     MT_MCU_EVENT_MT_PATCH_SEM    = 0x04,
+    MT_MCU_EVENT_LP_INFO         = 0x07,
     MT_MCU_EVENT_SCAN_DONE       = 0x0d,
     MT_MCU_EVENT_TX_DONE         = 0x0f,
     MT_MCU_EVENT_BSS_BEACON_LOSS = 0x13,
-    MT_MCU_EVENT_EXT             = 0xed
+    MT_MCU_EVENT_SCHED_SCAN_DONE = 0x23,
+    MT_MCU_EVENT_DBG_MSG         = 0x27,
+    MT_MCU_EVENT_RSSI_NOTIFY     = 0x96,
+    MT_MCU_EVENT_EXT             = 0xed,
+    MT_MCU_EVENT_COREDUMP        = 0xf0
 };
 
 /* GET_NIC_CAPAB TLV tags */
@@ -410,34 +452,25 @@ enum {
 struct mt7921u_radio_profile;
 struct mt7921u_scan_req_params;
 struct mt7921u_cipher_key_params;
+struct mt7921u_ap_caps;
+struct mt7921u_assoc_profile;
+struct mt_wmm_ac;
 
-typedef struct mt7921u_uni_bss_params {
+/* Everything the firmware has to know about our link to one AP. */
+typedef struct mt7921u_link_params {
     uint8_t bss_idx;
     uint8_t omac_idx;
     uint8_t band_idx;
     uint8_t wmm_idx;
-    uint8_t bssid[6];
     uint16_t bmc_wlan_idx;
     uint16_t sta_wlan_idx;
-    uint16_t beacon_interval_tu;
-    uint8_t dtim_period;
-    uint8_t conn_state; /* MT_CONN_STATE_* */
-    uint8_t phymode;
-    uint8_t phymode_ext;
-    bool active;
-    bool qos_enabled;
-} mt7921u_uni_bss_params_t;
-
-typedef struct mt7921u_uni_sta_params {
-    uint8_t bss_idx;
-    uint16_t wlan_idx;
-    uint8_t peer_addr[6];
+    uint8_t bssid[6];
     uint16_t aid;
-    uint8_t conn_state; /* MT_CONN_STATE_* */
-    bool qos_enabled;
-    bool is_new;
-    bool enable;
-} mt7921u_uni_sta_params_t;
+    int8_t rssi_dbm;
+    const mt7921u_nic_capab_t *nic;
+    const struct mt7921u_ap_caps *ap;             /* may be NULL only when disconnecting */
+    const struct mt7921u_assoc_profile *profile;  /* likewise */
+} mt7921u_link_params_t;
 
 typedef struct mt7921u_scan_done_info {
     uint8_t seq_num;
@@ -477,15 +510,6 @@ mt_status_t mt7921u_mcu_build_mac_enable_cmd(
     mt7921u_mcu_seq_t *seq_gen,
     uint8_t band_idx,
     bool enable,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-);
-
-mt_status_t mt7921u_mcu_build_radio_led_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    uint8_t ctrl_id,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
@@ -565,60 +589,87 @@ mt_status_t mt7921u_mcu_parse_scan_done_event(
 mt_status_t mt7921u_mcu_build_channel_switch_cmd(
     mt7921u_mcu_seq_t *seq_gen,
     const mt7921u_chan_switch_params_t *params,
+    bool set_rx_path,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
     uint8_t *out_seq
 );
 
-/* Phase 4 Unified BSS_INFO_UPDATE, STA_REC_UPDATE, and WTBL HW cipher key builders */
-mt_status_t mt7921u_mcu_build_uni_bss_info_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    const mt7921u_uni_bss_params_t *params,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-);
+/*
+ * BSS and station records. All builders share the last four output parameters of the functions
+ * above. `connected` follows the 802.11 association, not port authorization.
+ */
+#define MT_MCU_OUT_PARAMS uint8_t *out_buf, size_t out_cap, size_t *out_len, uint8_t *out_seq
 
-mt_status_t mt7921u_mcu_build_uni_sta_rec_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    const mt7921u_uni_sta_params_t *params,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-);
+mt_status_t mt7921u_mcu_build_bss_basic_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, bool connected, MT_MCU_OUT_PARAMS);
 
-mt_status_t mt7921u_mcu_build_uni_sta_key_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    uint8_t bss_idx,
-    uint16_t wlan_idx,
-    const struct mt7921u_cipher_key_params *key_params,
-    const uint8_t *cached_gtk_16,
-    uint8_t cached_gtk_id,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-);
+/* HE parameters and BSS colour; MT_ERR_UNSUPPORTED when the link does not use HE. */
+mt_status_t mt7921u_mcu_build_bss_he_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, MT_MCU_OUT_PARAMS);
 
-/* Phase 5 A-MPDU Block-Ack & Modern Standby USB HIF suspend/resume MCU builders */
-mt_status_t mt7921u_mcu_build_uni_sta_ba_cmd(
-    mt7921u_mcu_seq_t *seq_gen,
-    uint8_t bss_idx,
-    uint16_t wlan_idx,
-    uint8_t tid,
-    bool is_tx_originator,
-    bool enable,
-    bool amsdu,
-    uint16_t ssn,
-    uint16_t win_size,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_len,
-    uint8_t *out_seq
-);
+/* Operating channel of the BSS. */
+mt_status_t mt7921u_mcu_build_bss_rlm_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, MT_MCU_OUT_PARAMS);
+
+/* Start firmware beacon tracking, which reports MT_MCU_EVENT_BSS_BEACON_LOSS. */
+mt_status_t mt7921u_mcu_build_bss_bcnft_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, MT_MCU_OUT_PARAMS);
+
+/* The AP's station record. `state` is MT_STA_STATE_*; `newly` allocates the WTBL entry. */
+mt_status_t mt7921u_mcu_build_sta_rec_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, bool enable, bool newly, uint8_t state,
+    MT_MCU_OUT_PARAMS);
+
+/* The record that receives broadcast and multicast frames and holds the group key. */
+mt_status_t mt7921u_mcu_build_bmc_sta_rec_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, bool enable, MT_MCU_OUT_PARAMS);
+
+/* For BIP the group data key `gtk` must be programmed together with the integrity key. */
+mt_status_t mt7921u_mcu_build_key_cmd(
+    mt7921u_mcu_seq_t *seq_gen, uint8_t bss_idx, uint16_t wlan_idx,
+    const struct mt7921u_cipher_key_params *key, const struct mt7921u_cipher_key_params *gtk,
+    MT_MCU_OUT_PARAMS);
+
+/* A block-ack session takes two commands: the WTBL entry, then the station record. */
+typedef struct mt7921u_ba_params {
+    uint8_t bss_idx;
+    uint16_t wlan_idx;
+    uint8_t peer_addr[6];
+    uint8_t tid;
+    bool is_tx;
+    bool enable;
+    bool amsdu;
+    uint16_t ssn;
+    uint16_t win_size;
+} mt7921u_ba_params_t;
+
+mt_status_t mt7921u_mcu_build_wtbl_ba_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_ba_params_t *ba, MT_MCU_OUT_PARAMS);
+mt_status_t mt7921u_mcu_build_sta_ba_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_ba_params_t *ba, MT_MCU_OUT_PARAMS);
+
+/* EDCA parameters in ACI order (BE, BK, VI, VO). */
+mt_status_t mt7921u_mcu_build_edca_cmd(
+    mt7921u_mcu_seq_t *seq_gen, uint8_t bss_idx, uint8_t wmm_idx, bool qos, const struct mt_wmm_ac *wmm,
+    MT_MCU_OUT_PARAMS);
+
+mt_status_t mt7921u_mcu_build_rts_threshold_cmd(
+    mt7921u_mcu_seq_t *seq_gen, uint32_t len_threshold, MT_MCU_OUT_PARAMS);
+
+/*
+ * Status of a command response. MT_ERR_SEQ_MISMATCH: the payload belongs to another command,
+ * keep waiting. MT_ERR_FW_REJECTED: the firmware refused.
+ */
+mt_status_t mt7921u_mcu_check_response(uint32_t cmd, const uint8_t *payload, size_t payload_len);
+
+/* Option flags in the header of a received MCU message */
+#define MT_MCU_OPTION_UNI_EVENT           MT_BIT(1)
+#define MT_MCU_OPTION_UNSOLICITED         MT_BIT(2)
+
+/* Does this message announce an event instead of answering a command? */
+bool mt7921u_mcu_is_unsolicited(const mt7921u_mcu_resp_view_t *view);
 
 mt_status_t mt7921u_mcu_build_hif_suspend_cmd(
     mt7921u_mcu_seq_t *seq_gen,

@@ -38,32 +38,58 @@
     <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
     <ConfigurationType>Driver</ConfigurationType>
     <DriverType>KMDF</DriverType>
-    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <DriverTargetPlatform>Windows Driver</DriverTargetPlatform>
     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
     <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
     <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
+    <!-- The class extensions of Windows 11 21H2 (22000). These switches add the headers and stub libraries. -->
+    <NetAdapterDriver>true</NetAdapterDriver>
+    <NETADAPTER_VERSION_MAJOR>2</NETADAPTER_VERSION_MAJOR>
+    <NETADAPTER_VERSION_MINOR>2</NETADAPTER_VERSION_MINOR>
+    <WifiDriver>true</WifiDriver>
+    <WIFI_VERSION_MAJOR>1</WIFI_VERSION_MAJOR>
+    <WIFI_VERSION_MINOR>0</WIFI_VERSION_MINOR>
+    <SupportsPackaging>true</SupportsPackaging>
     <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
     <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
 
+  <PropertyGroup>
+    <FirmwareDir>$(ProjectDir)..\firmware\</FirmwareDir>
+    <HaveFirmware Condition="Exists('$(FirmwareDir)WIFI_MT7961_patch_mcu_1_2_hdr.bin') and Exists('$(FirmwareDir)WIFI_RAM_CODE_MT7961_1.bin') and Exists('$(FirmwareDir)WIFI_MT7902_patch_mcu_1_1_hdr.bin') and Exists('$(FirmwareDir)WIFI_RAM_CODE_MT7902_1.bin')">true</HaveFirmware>
+    <!-- A catalog needs every file the INF names. Without firmware the driver still compiles, but cannot be packaged. -->
+    <EnableInf2cat Condition="'$(HaveFirmware)' != 'true'">false</EnableInf2cat>
+  </PropertyGroup>
+
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\include;$(KMDF_INC_PATH)$(KMDF_VER_PATH);$(IncludePath);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>MT7921U_KERNEL_MODE=1;NETADAPTERCX_MINIMUM_VERSION_REQUIRED=0;WIFI_MINIMUM_VERSION_REQUIRED=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>MT7921U_KERNEL_MODE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
       <WppEnabled>false</WppEnabled>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>netadaptercx.lib;wificx.lib;usbdex.lib;ntstrsafe.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>usbdex.lib;ntstrsafe.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+    </DriverSign>
   </ItemDefinitionGroup>
 
   <ItemGroup>
     <Inf Include="..\inf\mt7921u.inf" />
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(HaveFirmware)' == 'true'">
+    <FilesToPackage Include="$(FirmwareDir)WIFI_MT7961_patch_mcu_1_2_hdr.bin" />
+    <FilesToPackage Include="$(FirmwareDir)WIFI_RAM_CODE_MT7961_1.bin" />
+    <FilesToPackage Include="$(FirmwareDir)WIFI_MT7902_patch_mcu_1_1_hdr.bin" />
+    <FilesToPackage Include="$(FirmwareDir)WIFI_RAM_CODE_MT7902_1.bin" />
   </ItemGroup>
 
   <ItemGroup>
@@ -77,6 +103,7 @@
     <ClInclude Include="..\include\mt7921u\radio_caps.h" />
     <ClInclude Include="..\include\mt7921u\scan.h" />
     <ClInclude Include="..\include\mt7921u\mlme.h" />
+    <ClInclude Include="..\include\mt7921u\ap_caps.h" />
     <ClInclude Include="..\include\mt7921u\datapath.h" />
     <ClInclude Include="..\src\wificx\driver.h" />
   </ItemGroup>
@@ -86,17 +113,22 @@
     <ClCompile Include="..\src\hw\usb_proto.c" />
     <ClCompile Include="..\src\hw\fw_format.c" />
     <ClCompile Include="..\src\hw\mcu.c" />
+    <ClCompile Include="..\src\hw\mcu_sta.c" />
     <ClCompile Include="..\src\hw\mac_desc.c" />
     <ClCompile Include="..\src\hw\wdi_tlv.c" />
     <ClCompile Include="..\src\hw\radio_caps.c" />
     <ClCompile Include="..\src\hw\scan.c" />
     <ClCompile Include="..\src\hw\mlme.c" />
+    <ClCompile Include="..\src\hw\ap_caps.c" />
     <ClCompile Include="..\src\hw\datapath.c" />
+    <ClCompile Include="..\src\hw\rx_pool.c" />
     <!-- Windows ARM64 KMDF + NetAdapterCx + WiFiCx layer -->
     <ClCompile Include="..\src\wificx\driver.c" />
     <ClCompile Include="..\src\wificx\device.c" />
     <ClCompile Include="..\src\wificx\usb_transport.c" />
     <ClCompile Include="..\src\wificx\firmware_load.c" />
+    <ClCompile Include="..\src\wificx\worker.c" />
+    <ClCompile Include="..\src\wificx\station.c" />
     <ClCompile Include="..\src\wificx\wdi_commands.c" />
     <ClCompile Include="..\src\wificx\datapath_cx.c" />
   </ItemGroup>

@@ -8,7 +8,6 @@
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Mt7921uEvtDriverDeviceAdd)
-#pragma alloc_text(PAGE, Mt7921uEvtDriverContextCleanup)
 #endif
 
 _Use_decl_annotations_
@@ -19,11 +18,7 @@ DriverEntry(
 )
 {
     WDF_DRIVER_CONFIG config;
-    WDF_OBJECT_ATTRIBUTES attributes;
     NTSTATUS status;
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.EvtCleanupCallback = Mt7921uEvtDriverContextCleanup;
 
     WDF_DRIVER_CONFIG_INIT(&config, Mt7921uEvtDriverDeviceAdd);
     config.DriverPoolTag = MT7921U_POOL_TAG;
@@ -31,7 +26,7 @@ DriverEntry(
     status = WdfDriverCreate(
         DriverObject,
         RegistryPath,
-        &attributes,
+        WDF_NO_OBJECT_ATTRIBUTES,
         &config,
         WDF_NO_HANDLE
     );
@@ -46,12 +41,100 @@ DriverEntry(
 
 _Use_decl_annotations_
 VOID
-Mt7921uEvtDriverContextCleanup(
-    WDFOBJECT DriverObject
+Mt7921uEvtDeviceContextCleanup(
+    WDFOBJECT Object
 )
 {
-    UNREFERENCED_PARAMETER(DriverObject);
-    PAGED_CODE();
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetDeviceContext(Object);
+
+    if (devCtx->Sta != NULL) {
+        RtlSecureZeroMemory(&devCtx->Sta->Mlme, sizeof(devCtx->Sta->Mlme)); /* holds a key */
+        ExFreePoolWithTag(devCtx->Sta, MT7921U_POOL_TAG);
+        devCtx->Sta = NULL;
+    }
+    if (devCtx->RxPool != NULL) {
+        ExFreePoolWithTag(devCtx->RxPool, MT7921U_POOL_TAG);
+        devCtx->RxPool = NULL;
+    }
+}
+
+/* The country is an INF setting, because the adapter cannot tell where it is used. */
+static VOID
+Mt7921uReadCountryCode(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"CountryCode");
+    DECLARE_UNICODE_STRING_SIZE(value, 8);
+    WDFKEY key = NULL;
+
+    DevCtx->CountryCode[0] = '0';
+    DevCtx->CountryCode[1] = '0';
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(DevCtx->WdfDevice, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        return;
+    }
+    if (NT_SUCCESS(WdfRegistryQueryUnicodeString(key, &valueName, NULL, &value)) &&
+        value.Length >= 2 * sizeof(WCHAR) && value.Buffer[0] < 0x80 && value.Buffer[1] < 0x80) {
+        DevCtx->CountryCode[0] = (uint8_t)RtlUpcaseUnicodeChar(value.Buffer[0]);
+        DevCtx->CountryCode[1] = (uint8_t)RtlUpcaseUnicodeChar(value.Buffer[1]);
+    }
+    WdfRegistryClose(key);
+}
+
+static NTSTATUS
+Mt7921uCreateDeviceObjects(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_WORKITEM_CONFIG workCfg;
+    WDF_TIMER_CONFIG timerCfg;
+    NTSTATUS status;
+
+    KeInitializeEvent(&DevCtx->McuRespEvent, SynchronizationEvent, FALSE);
+    KeInitializeSpinLock(&DevCtx->McuRespLock);
+    KeInitializeSpinLock(&DevCtx->EventLock);
+    KeInitializeSpinLock(&DevCtx->ScanLock);
+    KeInitializeSpinLock(&DevCtx->RxLock);
+    KeInitializeSpinLock(&DevCtx->TxLock);
+
+    DevCtx->Sta = (PMT7921U_STATION)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*DevCtx->Sta), MT7921U_POOL_TAG);
+    DevCtx->RxPool = (mt7921u_rx_pool_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*DevCtx->RxPool), MT7921U_POOL_TAG);
+    if (DevCtx->Sta == NULL || DevCtx->RxPool == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    mt7921u_bss_cache_init(&DevCtx->Sta->BssCache);
+    mt7921u_rx_pool_init(DevCtx->RxPool);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = DevCtx->WdfDevice;
+
+    status = WdfWaitLockCreate(&attrs, &DevCtx->StateLock);
+    if (NT_SUCCESS(status)) {
+        status = WdfWaitLockCreate(&attrs, &DevCtx->McuLock);
+    }
+    if (NT_SUCCESS(status)) {
+        status = WdfWaitLockCreate(&attrs, &DevCtx->UsbCtrlLock);
+    }
+    if (NT_SUCCESS(status)) {
+        WDF_WORKITEM_CONFIG_INIT(&workCfg, Mt7921uEvtWorker);
+        workCfg.AutomaticSerialization = FALSE;
+        status = WdfWorkItemCreate(&workCfg, &attrs, &DevCtx->WorkerItem);
+    }
+    if (NT_SUCCESS(status)) {
+        WDF_WORKITEM_CONFIG_INIT(&workCfg, Mt7921uEvtRecoveryWorkItem);
+        workCfg.AutomaticSerialization = FALSE;
+        status = WdfWorkItemCreate(&workCfg, &attrs, &DevCtx->RecoveryWorkItem);
+    }
+    if (NT_SUCCESS(status)) {
+        WDF_TIMER_CONFIG_INIT(&timerCfg, Mt7921uEvtTickTimer);
+        timerCfg.AutomaticSerialization = FALSE;
+        status = WdfTimerCreate(&timerCfg, &attrs, &DevCtx->TickTimer);
+    }
+    return status;
 }
 
 _Use_decl_annotations_
@@ -97,6 +180,7 @@ Mt7921uEvtDriverDeviceAdd(
 
     /* Step 4: Create WDFDEVICE with our device context */
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, MT7921U_DEVICE_CONTEXT);
+    deviceAttributes.EvtCleanupCallback = Mt7921uEvtDeviceContextCleanup;
     status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &wdfDevice);
     if (!NT_SUCCESS(status)) {
         KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
@@ -104,61 +188,26 @@ Mt7921uEvtDriverDeviceAdd(
         return status;
     }
 
-    devCtx = Mt7921uGetDeviceContext(wdfDevice);
-    RtlZeroMemory(devCtx, sizeof(*devCtx));
+    devCtx = Mt7921uGetDeviceContext(wdfDevice); /* WDF zeroes the context */
     devCtx->WdfDevice = wdfDevice;
+    devCtx->SoftwareRadioOn = TRUE;
+    Mt7921uReadCountryCode(devCtx);
 
-    KeInitializeEvent(&devCtx->McuRespEvent, SynchronizationEvent, FALSE);
-    KeInitializeSpinLock(&devCtx->McuRespLock);
-    KeInitializeSpinLock(&devCtx->ScanLock);
-    KeInitializeSpinLock(&devCtx->MlmeLock);
-    KeInitializeSpinLock(&devCtx->RxRingLock);
-    mt7921u_bss_cache_init(&devCtx->BssCache);
-    mt7921u_mlme_init(&devCtx->Mlme, NULL);
-    mt7921u_rx_ring_init(&devCtx->RxStagingRing);
-
-    WDF_OBJECT_ATTRIBUTES lockAttrs;
-    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
-    lockAttrs.ParentObject = wdfDevice;
-
-    status = WdfWaitLockCreate(&lockAttrs, &devCtx->CtrlLock);
+    status = Mt7921uCreateDeviceObjects(devCtx);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    status = WdfWaitLockCreate(&lockAttrs, &devCtx->McuLock);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WDF_WORKITEM_CONFIG workCfg;
-    WDF_WORKITEM_CONFIG_INIT(&workCfg, Mt7921uEvtScanCompleteWorkItem);
-    status = WdfWorkItemCreate(&workCfg, &lockAttrs, &devCtx->ScanCompleteWorkItem);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WDF_WORKITEM_CONFIG mlmeWorkCfg;
-    WDF_WORKITEM_CONFIG_INIT(&mlmeWorkCfg, Mt7921uEvtMlmeWorkItem);
-    status = WdfWorkItemCreate(&mlmeWorkCfg, &lockAttrs, &devCtx->MlmeWorkItem);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WDF_WORKITEM_CONFIG recWorkCfg;
-    WDF_WORKITEM_CONFIG_INIT(&recWorkCfg, Mt7921uEvtRecoveryWorkItem);
-    status = WdfWorkItemCreate(&recWorkCfg, &lockAttrs, &devCtx->RecoveryWorkItem);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /* Step 5: Initialize WiFiCx device callbacks (Station adapter only in Phase 1) */
+    /*
+     * Step 5: Initialize WiFiCx device callbacks (station adapter only). The version names the WDI
+     * messages this driver was written for, not the newest one the headers know.
+     */
     WIFI_DEVICE_CONFIG_INIT(
         &wifiConfig,
-        WDI_VERSION_LATEST,
+        WDI_VERSION_1_1_7,
         Mt7921uEvtWifiDeviceSendCommand,
         Mt7921uEvtWifiDeviceCreateAdapter,
-        NULL /* Wi-Fi Direct deferred to post-Phase 5 */
+        NULL /* Wi-Fi Direct is not supported */
     );
 
     status = WifiDeviceInitialize(wdfDevice, &wifiConfig);

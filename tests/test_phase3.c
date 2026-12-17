@@ -159,31 +159,41 @@ static void test_wdi_scan_to_hw_scan_mcu_and_channel_switch(void)
     mt_wdi_tlv_writer_t w;
     mt_wdi_tlv_writer_init(&w, tlv_buf, sizeof(tlv_buf));
 
-    assert(mt_wdi_tlv_put_u32(&w, WDI_TLV_SCAN_MODE, 1u) == MT_OK); /* Active scan */
-    uint8_t dwell[8];
-    mt_put_le32(dwell + 0u, 120u); /* passive */
-    mt_put_le32(dwell + 4u, 35u);  /* active */
-    assert(mt_wdi_tlv_put(&w, WDI_TLV_SCAN_DWELL_TIME, dwell, sizeof(dwell)) == MT_OK);
-    assert(mt_wdi_tlv_put(&w, WDI_TLV_SSID, (const uint8_t *)"HomeNet", 7u) == MT_OK);
+    uint8_t mode[10] = { 0 };
+    mt_put_le32(mode + 1u, MT_WDI_SCAN_TYPE_ACTIVE);
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_SCAN_MODE, mode, sizeof(mode)) == MT_OK);
+    uint8_t dwell[12];
+    mt_put_le32(dwell + 0u, 35u);   /* active */
+    mt_put_le32(dwell + 4u, 120u);  /* passive */
+    mt_put_le32(dwell + 8u, 4000u); /* whole scan */
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_SCAN_DWELL_TIME, dwell, sizeof(dwell)) == MT_OK);
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_SSID, (const uint8_t *)"HomeNet", 7u) == MT_OK);
+    const uint8_t vendor_ie[7] = { 221u, 5u, 0x00u, 0x50u, 0xf2u, 0x04u, 0x10u };
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_VENDOR_SPECIFIC_IE, vendor_ie, sizeof(vendor_ie)) == MT_OK);
 
     /* Band channel list: 2.4 GHz (1, 6, 11) + 6 GHz (5, 21) */
-    uint8_t ch2g[16];
-    mt_put_le32(ch2g + 0u, MT_WDI_BAND_ID_2400);
-    mt_put_le32(ch2g + 4u, 1u);
-    mt_put_le32(ch2g + 8u, 6u);
-    mt_put_le32(ch2g + 12u, 11u);
-    assert(mt_wdi_tlv_put(&w, WDI_TLV_BAND_CHANNEL_LIST, ch2g, sizeof(ch2g)) == MT_OK);
+    uint8_t chans[12];
+    size_t c = 0u;
+    mt_put_le32(chans + 0u, 1u);
+    mt_put_le32(chans + 4u, 6u);
+    mt_put_le32(chans + 8u, 11u);
+    assert(mt_wdi_tlv_begin_container(&w, MT_WDI_TLV_BAND_CHANNEL, &c) == MT_OK);
+    assert(mt_wdi_tlv_put_u32(&w, MT_WDI_TLV_BANDID, MT_WDI_BAND_ID_2400) == MT_OK);
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_CHANNEL_INFO_LIST, chans, 12u) == MT_OK);
+    assert(mt_wdi_tlv_end_container(&w, c) == MT_OK);
 
-    uint8_t ch6g[12];
-    mt_put_le32(ch6g + 0u, MT_WDI_BAND_ID_6000);
-    mt_put_le32(ch6g + 4u, 5u);
-    mt_put_le32(ch6g + 8u, 21u);
-    assert(mt_wdi_tlv_put(&w, WDI_TLV_BAND_CHANNEL_LIST, ch6g, sizeof(ch6g)) == MT_OK);
+    mt_put_le32(chans + 0u, 5u);
+    mt_put_le32(chans + 4u, 21u);
+    assert(mt_wdi_tlv_begin_container(&w, MT_WDI_TLV_BAND_CHANNEL, &c) == MT_OK);
+    assert(mt_wdi_tlv_put_u32(&w, MT_WDI_TLV_BANDID, MT_WDI_BAND_ID_6000) == MT_OK);
+    assert(mt_wdi_tlv_put(&w, MT_WDI_TLV_CHANNEL_INFO_LIST, chans, 8u) == MT_OK);
+    assert(mt_wdi_tlv_end_container(&w, c) == MT_OK);
 
     mt7921u_scan_req_params_t sreq;
     assert(mt_wdi_decode_scan_request(tlv_buf, w.pos, &sreq) == MT_OK);
     assert(sreq.active_scan == true);
     assert(sreq.active_dwell_ms == 35u && sreq.passive_dwell_ms == 120u);
+    assert(sreq.max_scan_ms == 4000u && sreq.ies_len == sizeof(vendor_ie));
     assert(sreq.num_ssids == 1u && memcmp(sreq.ssids[0].ssid, "HomeNet", 7u) == 0);
     assert(sreq.num_channels == 5u);
     assert(sreq.channels[0].band == MT_BAND_2GHZ && sreq.channels[0].channel_num == 1u);
@@ -192,7 +202,7 @@ static void test_wdi_scan_to_hw_scan_mcu_and_channel_switch(void)
     /* Build Connac2 START_HW_SCAN MCU command */
     sreq.seq_num = 7u;
     mt7921u_mcu_seq_t mseq = { 0 };
-    uint8_t cmd_buf[1536];
+    uint8_t cmd_buf[2048];
     size_t cmd_len = 0u;
     uint8_t out_seq = 0u;
     assert(mt7921u_mcu_build_hw_scan_cmd(&mseq, &sreq, cmd_buf, sizeof(cmd_buf), &cmd_len, &out_seq) == MT_OK);
@@ -239,11 +249,26 @@ static void test_wdi_scan_to_hw_scan_mcu_and_channel_switch(void)
         .band_idx = 0u,
         .channel_band = 1u /* 5 GHz */
     };
-    assert(mt7921u_mcu_build_channel_switch_cmd(&mseq, &chsw, cmd_buf, sizeof(cmd_buf), &cmd_len, &out_seq) == MT_OK);
+    assert(mt7921u_mcu_build_channel_switch_cmd(&mseq, &chsw, false, cmd_buf, sizeof(cmd_buf), &cmd_len, &out_seq) == MT_OK);
     txd = (const mt7921u_mcu_txd_t *)(cmd_buf + 4);
     assert(txd->cid == MT_MCU_CMD_EXT_CID && txd->ext_cid == MT_MCU_EXT_CMD_CHANNEL_SWITCH);
     const uint8_t *chb = cmd_buf + 4 + sizeof(*txd);
     assert(chb[0] == 36u && chb[1] == 42u && chb[2] == MT_CMD_CBW_80MHZ && chb[10] == 1u);
+    assert(chb[3] == 2u && chb[4] == 2u); /* stream counts */
+    assert(mt7921u_mcu_build_channel_switch_cmd(&mseq, &chsw, true, cmd_buf, sizeof(cmd_buf), &cmd_len, &out_seq) == MT_OK);
+    assert(txd->ext_cid == MT_MCU_EXT_CMD_SET_RX_PATH && chb[4] == 3u); /* antenna mask */
+
+    /* More channels than the command can list: scan the whole channel domain instead */
+    sreq.num_channels = 70u;
+    for (uint32_t i = 0u; i < sreq.num_channels; i++) {
+        sreq.channels[i].band = MT_BAND_5GHZ;
+        sreq.channels[i].channel_num = (uint8_t)(i + 1u);
+    }
+    assert(mt7921u_mcu_build_hw_scan_cmd(&mseq, &sreq, cmd_buf, sizeof(cmd_buf), &cmd_len, &out_seq) == MT_OK);
+    assert(body[158] == 0u && body[159] == 0u);
+    sreq.num_channels = 40u; /* 32 in the main list, the rest in the extension list */
+    assert(mt7921u_mcu_build_hw_scan_cmd(&mseq, &sreq, cmd_buf, sizeof(cmd_buf), &cmd_len, &out_seq) == MT_OK);
+    assert(body[158] == 4u && body[159] == 32u);
 }
 
 static void test_wdi_bss_entry_list_indication(void)
@@ -261,9 +286,9 @@ static void test_wdi_bss_entry_list_indication(void)
 
     uint8_t ind_buf[2048];
     size_t ind_len = 0u;
-    uint32_t written = 0u;
-    assert(mt_wdi_build_bss_entry_list_indication(0u, &cache, ind_buf, sizeof(ind_buf), &ind_len, &written) == MT_OK);
-    assert(written == 1u);
+    uint32_t next = 0u;
+    assert(mt_wdi_build_bss_entry_list_indication(NULL, 0u, &cache, 0u, ind_buf, sizeof(ind_buf), &ind_len, &next) == MT_OK);
+    assert(next == 1u);
     assert(ind_len > MT_WDI_MSG_HDR_SIZE);
 
     mt_wdi_msg_hdr_t hdr;
@@ -272,27 +297,47 @@ static void test_wdi_bss_entry_list_indication(void)
 
     mt_wdi_tlv_view_t entry_tlv;
     assert(mt_wdi_tlv_find(ind_buf + MT_WDI_MSG_HDR_SIZE, ind_len - MT_WDI_MSG_HDR_SIZE,
-                           WDI_TLV_BSS_ENTRY, &entry_tlv) == MT_OK);
+                           MT_WDI_TLV_BSS_ENTRY, &entry_tlv) == MT_OK);
 
     mt_wdi_tlv_view_t sub;
-    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, WDI_TLV_BSSID, &sub) == MT_OK);
+    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, MT_WDI_TLV_BSSID, &sub) == MT_OK);
     assert(sub.length == 6u && memcmp(sub.value, bssid, 6u) == 0);
 
-    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, WDI_TLV_BSS_ENTRY_SIGNAL_INFO, &sub) == MT_OK);
+    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, MT_WDI_TLV_BSS_ENTRY_SIGNAL_INFO, &sub) == MT_OK);
     assert(sub.length == 8u && (int32_t)mt_get_le32(sub.value) == -60);
     assert(mt_get_le32(sub.value + 4u) == 80u); /* -60 dBm -> 80% link quality */
 
-    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, WDI_TLV_BSS_ENTRY_CHANNEL_INFO, &sub) == MT_OK);
-    assert(sub.length == 8u && mt_get_le32(sub.value) == MT_WDI_BAND_ID_5000 && mt_get_le32(sub.value + 4u) == 149u);
+    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, MT_WDI_TLV_BSS_ENTRY_CHANNEL_INFO, &sub) == MT_OK);
+    assert(sub.length == 8u && mt_get_le32(sub.value) == 149u && mt_get_le32(sub.value + 4u) == MT_WDI_BAND_ID_5000);
 
-    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, WDI_TLV_BEACON_FRAME, &sub) == MT_OK);
+    assert(mt_wdi_tlv_find(entry_tlv.value, entry_tlv.length, MT_WDI_TLV_BEACON_FRAME, &sub) == MT_OK);
     assert(sub.length == bss.raw_body_len);
 
-    /* Scan complete indication */
-    uint8_t done_buf[MT_WDI_MSG_HDR_SIZE];
-    size_t done_len = 0u;
-    assert(mt_wdi_build_scan_complete_indication(0u, 0u, done_buf, sizeof(done_buf), &done_len) == MT_OK);
-    assert(done_len == MT_WDI_MSG_HDR_SIZE);
+    /* A list that does not fit one message is continued from the returned index. */
+    static mt7921u_bss_cache_t big;
+    mt7921u_bss_cache_init(&big);
+    for (uint8_t i = 0u; i < 20u; i++) {
+        bss.bssid[5] = i;
+        assert(mt7921u_bss_cache_upsert(&big, &bss) == MT_OK);
+    }
+    uint32_t index = 0u;
+    uint32_t messages = 0u;
+    uint32_t entries = 0u;
+    while (index < big.count) {
+        assert(mt_wdi_build_bss_entry_list_indication(NULL, 0u, &big, index, ind_buf, 1024u, &ind_len, &next) == MT_OK);
+        assert(next > index);
+        mt_wdi_tlv_iter_t it;
+        mt_wdi_tlv_iter_init(&it, ind_buf + MT_WDI_MSG_HDR_SIZE, ind_len - MT_WDI_MSG_HDR_SIZE);
+        mt_wdi_tlv_view_t v;
+        bool more = false;
+        while (mt_wdi_tlv_iter_next(&it, &v, &more) == MT_OK && more) {
+            assert(v.type == MT_WDI_TLV_BSS_ENTRY);
+            entries++;
+        }
+        index = next;
+        messages++;
+    }
+    assert(entries == 20u && messages > 1u);
 }
 
 int main(void)

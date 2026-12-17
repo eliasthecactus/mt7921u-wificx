@@ -18,6 +18,21 @@ int8_t mt7921u_rcpi_to_rssi_dbm(uint8_t rcpi)
     return (int8_t)rssi;
 }
 
+int8_t mt7921u_rxd_best_rssi(const mt7921u_rxd_info_t *info)
+{
+    int8_t best = -127;
+    if (info != NULL && info->has_rssi) {
+        for (size_t i = 0u; i < MT_ARRAY_SIZE(info->chain_rssi_dbm); i++) {
+            /* Unused chains report RCPI 0 or 0xff, outside the range of a real signal. */
+            int8_t v = info->chain_rssi_dbm[i];
+            if (v > best && v < 0) {
+                best = v;
+            }
+        }
+    }
+    return best;
+}
+
 mt_status_t mt7921u_encode_txd(
     const mt7921u_txd_params_t *params,
     uint8_t out_txd[MT_USB_TXD_SIZE]
@@ -34,34 +49,36 @@ mt_status_t mt7921u_encode_txd(
 
     memset(out_txd, 0, MT_USB_TXD_SIZE);
 
-    /* DW0: total TX bytes (TXWI + payload), packet format, queue index */
-    uint32_t dw0 = mt_field_prep(MT_TXD0_TX_BYTES, total_tx_bytes) |
-                   mt_field_prep(MT_TXD0_PKT_FMT, MT_TX_PKT_CT) |
-                   mt_field_prep(MT_TXD0_Q_IDX, params->q_idx);
-    if (params->hdr_format == MT_HDR_FORMAT_802_3) {
-        /* 802.3 Ethernet header ethertype sits at 12 bytes = 6 half-words */
-        dw0 |= mt_field_prep(MT_TXD0_ETH_TYPE_OFFSET, 6u);
-    }
+    const bool is_8023 = (params->hdr_format == MT_HDR_FORMAT_802_3);
 
-    /* DW1: long format, own MAC, TID, header format, WLAN index */
+    /* DW0: total TX bytes (TXWI + payload), packet format, queue index. USB uses store-and-forward. */
+    uint32_t dw0 = mt_field_prep(MT_TXD0_TX_BYTES, total_tx_bytes) |
+                   mt_field_prep(MT_TXD0_PKT_FMT, MT_TX_PKT_SF) |
+                   mt_field_prep(MT_TXD0_Q_IDX, params->q_idx);
+
+    /* DW1: long format, own MAC, TID, header format, WLAN index. Bit 15 is shared with HDR_INFO. */
     uint32_t dw1 = MT_TXD1_LONG_FORMAT |
                    mt_field_prep(MT_TXD1_WLAN_IDX, params->wlan_idx) |
                    mt_field_prep(MT_TXD1_OWN_MAC, params->own_mac_idx) |
                    mt_field_prep(MT_TXD1_TID, params->tid) |
                    mt_field_prep(MT_TXD1_HDR_FORMAT, (uint32_t)params->hdr_format);
-    if (params->hdr_format == MT_HDR_FORMAT_802_3) {
-        dw1 |= MT_TXD1_ETH_802_3;
+    if (is_8023) {
+        if (params->is_ethertype) {
+            dw1 |= MT_TXD1_ETH_802_3;
+        }
+    } else {
+        dw1 |= mt_field_prep(MT_TXD1_HDR_INFO, (uint32_t)params->hdr_len / 2u);
     }
 
-    /* DW2: frame type/subtype, multicast flag */
+    /* DW2: frame type/subtype */
     uint32_t dw2 = mt_field_prep(MT_TXD2_FRAME_TYPE, params->frame_type) |
                    mt_field_prep(MT_TXD2_SUB_TYPE, params->sub_type);
-    if (params->is_multicast) {
+    if (!is_8023 && params->is_multicast) {
         dw2 |= MT_TXD2_MULTICAST;
     }
 
     /* DW3: retry limit, protection, no-ack */
-    uint32_t dw3 = mt_field_prep(MT_TXD3_REM_TX_COUNT, 0x1fu);
+    uint32_t dw3 = mt_field_prep(MT_TXD3_REM_TX_COUNT, 15u);
     if (params->protect_frame) {
         dw3 |= MT_TXD3_PROTECT_FRAME;
     }
@@ -72,14 +89,33 @@ mt_status_t mt7921u_encode_txd(
     /* DW5: PID and TX status reporting */
     uint32_t dw5 = mt_field_prep(MT_TXD5_PID, params->pid);
     if (params->request_tx_status) {
-        dw5 |= MT_TXD5_TX_STATUS_MCU | MT_TXD5_TX_STATUS_FMT;
+        dw5 |= MT_TXD5_TX_STATUS_HOST;
+    }
+    if (params->add_ba_req) {
+        dw5 |= MT_TXD5_ADD_BA;
     }
 
-    /* DW7: checksum offload & frame type mirror */
-    uint32_t dw7 = mt_field_prep(MT_TXD7_TYPE, params->frame_type) |
-                   mt_field_prep(MT_TXD7_SUB_TYPE, params->sub_type);
-    if (params->checksum_offload && params->hdr_format == MT_HDR_FORMAT_802_3) {
-        dw7 |= MT_TXD7_IP_SUM | MT_TXD7_UDP_TCP_SUM;
+    uint32_t dw6 = 0u;
+    uint32_t dw7 = params->hw_amsdu ? MT_TXD7_HW_AMSDU : 0u;
+    uint32_t dw8 = 0u;
+    if (is_8023) {
+        dw7 |= mt_field_prep(MT_TXD7_TYPE, params->frame_type) |
+               mt_field_prep(MT_TXD7_SUB_TYPE, params->sub_type);
+    } else {
+        dw8 |= mt_field_prep(MT_TXD8_L_TYPE, params->frame_type) |
+               mt_field_prep(MT_TXD8_L_SUB_TYPE, params->sub_type);
+    }
+
+    if (params->fixed_rate) {
+        const uint32_t rate = params->is_2ghz
+            ? (mt_field_prep(MT_TX_RATE_MODE, MT_TX_RATE_MODE_CCK) | mt_field_prep(MT_TX_RATE_IDX, MT_CCK_RATE_1M))
+            : (mt_field_prep(MT_TX_RATE_MODE, MT_TX_RATE_MODE_OFDM) | mt_field_prep(MT_TX_RATE_IDX, MT_OFDM_RATE_6M));
+        dw2 |= MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD;
+        dw3 |= MT_TXD3_BA_DISABLE;
+        dw6 |= MT_TXD6_FIXED_BW | mt_field_prep(MT_TXD6_TX_RATE, rate);
+        if (params->num_antennas > 1u) {
+            dw7 |= mt_field_prep(MT_TXD7_SPE_IDX, MT_TXD7_SPE_2ANT);
+        }
     }
 
     mt_put_le32(out_txd +  0u, dw0);
@@ -87,7 +123,9 @@ mt_status_t mt7921u_encode_txd(
     mt_put_le32(out_txd +  8u, dw2);
     mt_put_le32(out_txd + 12u, dw3);
     mt_put_le32(out_txd + 20u, dw5);
+    mt_put_le32(out_txd + 24u, dw6);
     mt_put_le32(out_txd + 28u, dw7);
+    mt_put_le32(out_txd + 32u, dw8);
 
     return MT_OK;
 }
@@ -135,38 +173,66 @@ mt_status_t mt7921u_parse_rxd(
         return MT_OK;
     }
 
-    if ((dw2 & MT_RXD2_NORMAL_MAX_LEN_ERR) != 0u) {
+    if ((dw2 & (MT_RXD2_NORMAL_MAX_LEN_ERR | MT_RXD2_NORMAL_AMSDU_ERR)) != 0u ||
+        (dw1 & MT_RXD1_NORMAL_BAND_IDX) != 0u) {
         return MT_ERR_BAD_FORMAT;
+    }
+    if ((dw2 & MT_RXD2_NORMAL_HDR_TRANS) != 0u && (dw1 & MT_RXD1_NORMAL_CM) != 0u) {
+        return MT_ERR_BAD_FORMAT; /* translated although the cipher did not match */
     }
 
     out_info->wlan_idx = (uint16_t)mt_field_get(MT_RXD1_NORMAL_WLAN_IDX, dw1);
     out_info->band_idx = (uint8_t)mt_field_get(MT_RXD1_NORMAL_BAND_IDX, dw1);
     out_info->sec_mode = (uint8_t)mt_field_get(MT_RXD1_NORMAL_SEC_MODE, dw1);
     out_info->fcs_error = ((dw1 & MT_RXD1_NORMAL_FCS_ERR) != 0u);
-    out_info->mic_error = ((dw1 & MT_RXD1_NORMAL_TKIP_MIC_ERR) != 0u);
+    out_info->mic_error = ((dw1 & (MT_RXD1_NORMAL_TKIP_MIC_ERR | MT_RXD1_NORMAL_ICV_ERR)) != 0u);
+    out_info->key_id = (uint8_t)mt_field_get(MT_RXD1_NORMAL_KEY_ID, dw1);
     out_info->decrypted = (out_info->sec_mode != 0u) &&
                           ((dw1 & (MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM)) == 0u);
 
     out_info->bssid_idx = (uint8_t)mt_field_get(MT_RXD2_NORMAL_BSSID, dw2);
     out_info->tid = (uint8_t)mt_field_get(MT_RXD2_NORMAL_TID, dw2);
     out_info->hdr_translated_8023 = ((dw2 & MT_RXD2_NORMAL_HDR_TRANS) != 0u);
-    out_info->channel_num = (uint8_t)mt_field_get(MT_RXD3_NORMAL_CH_FREQ, dw3);
-    out_info->is_amsdu = (mt_field_get(MT_RXD4_NORMAL_PAYLOAD_FMT, dw4) != 0u);
+    out_info->hdr_trans_error = ((dw2 & MT_RXD2_NORMAL_HDR_TRANS_ERR) != 0u);
+    out_info->is_fragment = ((dw2 & MT_RXD2_NORMAL_FRAG) != 0u);
+    out_info->non_ampdu = ((dw2 & MT_RXD2_NORMAL_NON_AMPDU) != 0u);
+
+    /* 6 GHz channels are reported as 181 + (channel - 1) / 4. */
+    const uint32_t ch_freq = mt_field_get(MT_RXD3_NORMAL_CH_FREQ, dw3);
+    if (ch_freq > 180u) {
+        out_info->is_6ghz = true;
+        out_info->channel_num = (uint8_t)(((ch_freq - 181u) * 4u) + 1u);
+    } else {
+        out_info->is_5ghz = (ch_freq > 14u);
+        out_info->channel_num = (uint8_t)ch_freq;
+    }
+
+    const uint32_t amsdu = mt_field_get(MT_RXD4_NORMAL_PAYLOAD_FMT, dw4);
+    out_info->is_amsdu = (amsdu != 0u);
+    out_info->amsdu_first = (amsdu == MT_RXD4_FIRST_AMSDU_FRAME);
+    out_info->amsdu_last = (amsdu == MT_RXD4_LAST_AMSDU_FRAME);
 
     size_t offset = MT_RXD_BASE_SIZE;
 
     /* Optional RXD groups appear in Connac2 order: Group 4, Group 1, Group 2, Group 3, Group 5 */
     if ((dw1 & MT_RXD1_NORMAL_GROUP_4) != 0u) {
-        offset += 16u; /* 4 DW */
-        if (offset > total_len) {
+        if (offset + 16u > total_len) {
             return MT_ERR_BAD_FORMAT;
         }
+        out_info->has_fc = true;
+        out_info->frame_control = mt_get_le16(buf + offset);
+        out_info->seq_ctrl = mt_get_le16(buf + offset + 8u);
+        out_info->qos_ctrl = mt_get_le16(buf + offset + 10u);
+        offset += 16u; /* 4 DW */
     }
     if ((dw1 & MT_RXD1_NORMAL_GROUP_1) != 0u) {
-        offset += 16u; /* 4 DW */
-        if (offset > total_len) {
+        if (offset + 16u > total_len) {
             return MT_ERR_BAD_FORMAT;
         }
+        out_info->has_pn = true;
+        out_info->pn = (uint64_t)mt_get_le32(buf + offset) |
+                       ((uint64_t)mt_get_le16(buf + offset + 4u) << 32u);
+        offset += 16u; /* 4 DW */
     }
     if ((dw1 & MT_RXD1_NORMAL_GROUP_2) != 0u) {
         if (offset + 8u > total_len) {

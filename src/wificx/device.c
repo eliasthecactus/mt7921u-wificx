@@ -28,26 +28,25 @@ Mt7921uToWdiBandId(
     }
 }
 
-static DOT11_PHY_TYPE
-Mt7921uToDot11PhyType(
+static WDI_PHY_TYPE
+Mt7921uToWdiPhyType(
     _In_ mt_phy_type_t Phy
 )
 {
     switch (Phy) {
     case MT_PHY_HRDSSS_B:
-        return dot11_phy_type_hrdsss;
-    case MT_PHY_ERP_G:
-        return dot11_phy_type_erp;
+        return WDI_PHY_TYPE_HRDSSS;
     case MT_PHY_OFDM_A:
-        return dot11_phy_type_ofdm;
+        return WDI_PHY_TYPE_OFDM;
     case MT_PHY_HT_N:
-        return dot11_phy_type_ht;
+        return WDI_PHY_TYPE_HT;
     case MT_PHY_VHT_AC:
-        return dot11_phy_type_vht;
+        return WDI_PHY_TYPE_VHT;
     case MT_PHY_HE_AX:
-        return dot11_phy_type_he;
+        return WDI_PHY_TYPE_HE;
+    case MT_PHY_ERP_G:
     default:
-        return dot11_phy_type_erp;
+        return WDI_PHY_TYPE_ERP;
     }
 }
 
@@ -66,28 +65,31 @@ Mt7921uEvtDevicePrepareHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PAGED_CODE();
 
+    WdfWaitLockAcquire(devCtx->StateLock, NULL);
     status = Mt7921uUsbInit(devCtx);
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: USB initialization failed: 0x%08X\n", status));
-        return status;
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uTxEntriesCreate(devCtx);
     }
-
-    status = Mt7921uHardwareBringUp(devCtx);
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: Hardware bring-up failed: 0x%08X\n", status));
-        return status;
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uHardwareBringUp(devCtx);
+        for (int retry = 0; retry < 2 && !NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND &&
+                            status != STATUS_OBJECT_PATH_NOT_FOUND; retry++) {
+            MT7921uTrace(DPFLTR_WARNING_LEVEL, "Bring-up failed (0x%08X), retrying\n", status);
+            status = Mt7921uHardwareRestart(devCtx);
+        }
     }
-
-    status = Mt7921uReportWifiCapabilities(devCtx);
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: Capability reporting failed: 0x%08X\n", status));
-        return status;
+    if (NT_SUCCESS(status)) {
+        mt7921u_mlme_init(&devCtx->Sta->Mlme, devCtx->MacAddr, &devCtx->NicCap);
+    } else {
+        Mt7921uUsbStopPipes(devCtx); /* no ReleaseHardware call follows a failure before D0 */
+        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot start the adapter: 0x%08X\n", status);
     }
+    WdfWaitLockRelease(devCtx->StateLock);
 
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uReportWifiCapabilities(devCtx);
+    }
+    return status;
 }
 
 _Use_decl_annotations_
@@ -102,14 +104,78 @@ Mt7921uEvtDeviceReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PAGED_CODE();
 
-    Mt7921uUsbStopReaders(devCtx);
-
+    WdfWaitLockAcquire(devCtx->StateLock, NULL);
+    devCtx->InD0 = FALSE;
+    Mt7921uUsbStopPipes(devCtx);
     if (devCtx->FwLoaded) {
         (void)Mt7921uWfsysReset(devCtx);
         devCtx->FwLoaded = FALSE;
     }
+    WdfWaitLockRelease(devCtx->StateLock);
 
+    /* Nothing may touch the hardware after this callback. */
+    WdfTimerStop(devCtx->TickTimer, TRUE);
+    WdfWorkItemFlush(devCtx->RecoveryWorkItem);
+    WdfWorkItemFlush(devCtx->WorkerItem);
+    Mt7921uWorkerFailCommands(devCtx);
     return STATUS_SUCCESS;
+}
+
+/* Continue with the firmware that stayed loaded through the suspend. StateLock held. */
+static NTSTATUS
+Mt7921uResume(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    uint32_t val = 0;
+    NTSTATUS status = Mt7921uUsbReadReg32(DevCtx, MT_CONN_ON_MISC, &val);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if ((val & MT_TOP_MISC2_FW_N9_RDY) != MT_TOP_MISC2_FW_N9_RDY) {
+        return STATUS_DEVICE_POWER_FAILURE; /* the port lost power, and with it the firmware */
+    }
+
+    BOOLEAN reinitDma = TRUE;
+    for (int i = 0; i < 10; i++) {
+        if (NT_SUCCESS(Mt7921uUsbReadReg32(DevCtx, MT_WF_SW_DEF_CR_USB_MCU_EVENT, &val))) {
+            if ((val & MT_WF_SW_SER_TRIGGER_SUSPEND) == 0u) {
+                reinitDma = FALSE;
+                break;
+            }
+            if ((val & MT_WF_SW_SER_DONE_SUSPEND) != 0u) {
+                (void)Mt7921uUsbWriteReg32(DevCtx, MT_WF_SW_DEF_CR_USB_MCU_EVENT, 0u);
+                break;
+            }
+        }
+        LARGE_INTEGER delay;
+        delay.QuadPart = -(20LL * 10000LL);
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+
+    /* DmaInit sets this marker. If it is gone, the DMA engine was reset while suspended. */
+    if (!reinitDma) {
+        status = Mt7921uUsbReadReg32(DevCtx, MT_WFDMA_DUMMY_CR, &val);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        reinitDma = (val & MT_WFDMA_NEED_REINIT) == 0u;
+    }
+    if (reinitDma) {
+        status = Mt7921uDmaInit(DevCtx, TRUE);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    status = Mt7921uUsbStartPipes(DevCtx);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_hif_suspend_cmd(&DevCtx->McuSeq, false, MT7921U_MCU_OUT(DevCtx));
+    return Mt7921uMcuSubmit(DevCtx, MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_HIF_CTRL), st, TRUE, NULL, 0, NULL);
 }
 
 _Use_decl_annotations_
@@ -120,51 +186,24 @@ Mt7921uEvtDeviceD0Entry(
 )
 {
     PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetDeviceContext(Device);
-    NTSTATUS status;
+    NTSTATUS status = STATUS_SUCCESS;
 
-    if (PreviousState == WdfPowerDeviceD3Final) {
-        return STATUS_SUCCESS;
-    }
-
-    /* Modern Standby resume handshake (matches mt7921u_resume) */
-    BOOLEAN reinitDma = TRUE;
-    for (int i = 0; i < 10; i++) {
-        uint32_t evtVal = 0;
-        if (NT_SUCCESS(Mt7921uUsbReadReg32(devCtx, MT_WF_SW_DEF_CR_USB_MCU_EVENT, &evtVal))) {
-            if ((evtVal & MT_WF_SW_SER_TRIGGER_SUSPEND) == 0u) {
-                reinitDma = FALSE;
-                break;
-            }
-            if ((evtVal & MT_WF_SW_SER_DONE_SUSPEND) != 0u) {
-                (void)Mt7921uUsbWriteReg32(devCtx, MT_WF_SW_DEF_CR_USB_MCU_EVENT, 0u);
-                break;
-            }
-        }
-        LARGE_INTEGER delay;
-        delay.QuadPart = -(20LL * 10000LL);
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
-
-    if (reinitDma) {
-        status = Mt7921uDmaInit(devCtx, TRUE);
+    WdfWaitLockAcquire(devCtx->StateLock, NULL);
+    /* After PrepareHardware (D3Final) the adapter already runs. */
+    if (PreviousState != WdfPowerDeviceD3Final || !devCtx->FwLoaded) {
+        status = devCtx->FwLoaded ? Mt7921uResume(devCtx) : STATUS_DEVICE_NOT_READY;
         if (!NT_SUCCESS(status)) {
-            return status;
+            MT7921uTrace(DPFLTR_WARNING_LEVEL, "Resume failed (0x%08X), restarting the firmware\n", status);
+            status = Mt7921uHardwareRestart(devCtx);
         }
     }
+    devCtx->InD0 = NT_SUCCESS(status);
+    WdfWaitLockRelease(devCtx->StateLock);
 
-    status = Mt7921uUsbStartReaders(devCtx);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (NT_SUCCESS(status)) {
+        WdfWorkItemEnqueue(devCtx->WorkerItem);
     }
-
-    uint8_t cmdBuf[128];
-    size_t cmdLen = 0;
-    uint8_t seq = 0;
-    if (mt7921u_mcu_build_hif_suspend_cmd(&devCtx->McuSeq, false, cmdBuf, sizeof(cmdBuf), &cmdLen, &seq) == MT_OK) {
-        (void)Mt7921uUsbSendPrebuiltMcuCmdSync(devCtx, cmdBuf, cmdLen, seq, TRUE);
-    }
-
-    return STATUS_SUCCESS;
+    return status;
 }
 
 _Use_decl_annotations_
@@ -176,91 +215,111 @@ Mt7921uEvtDeviceD0Exit(
 {
     PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetDeviceContext(Device);
 
-    if (devCtx->FwLoaded && TargetState != WdfPowerDeviceD3Final) {
-        uint8_t cmdBuf[128];
-        size_t cmdLen = 0;
-        uint8_t seq = 0;
-        if (mt7921u_mcu_build_hif_suspend_cmd(&devCtx->McuSeq, true, cmdBuf, sizeof(cmdBuf), &cmdLen, &seq) == MT_OK) {
-            (void)Mt7921uUsbSendPrebuiltMcuCmdSync(devCtx, cmdBuf, cmdLen, seq, TRUE);
+    WdfWaitLockAcquire(devCtx->StateLock, NULL); /* waits for a running command or recovery */
+
+    if (devCtx->InD0 && devCtx->FwLoaded) {
+        /*
+         * There is no wake or rekey offload, so no connection survives the low-power state. End it
+         * properly instead of letting both sides find out later.
+         */
+        Mt7921uScanFinish(devCtx, STATUS_CANCELLED, TRUE);
+        Mt7921uConnectAbort(devCtx, STATUS_CANCELLED, MT_WDI_ASSOC_STATUS_ABORTED);
+        Mt7921uStationDisconnect(devCtx, 3u /* leaving */, MT_WDI_ASSOC_STATUS_UNABLE_TO_MAINTAIN);
+
+        if (TargetState != WdfPowerDeviceD3Final) {
+            Mt7921uMcuLock(devCtx);
+            mt_status_t st = mt7921u_mcu_build_hif_suspend_cmd(&devCtx->McuSeq, true, MT7921U_MCU_OUT(devCtx));
+            (void)Mt7921uMcuSubmit(devCtx, MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_HIF_CTRL), st, TRUE, NULL, 0, NULL);
         }
     }
+    devCtx->InD0 = FALSE;
+    Mt7921uUsbStopPipes(devCtx);
+    WdfWaitLockRelease(devCtx->StateLock);
 
-    Mt7921uUsbStopReaders(devCtx);
     return STATUS_SUCCESS;
 }
+
+typedef struct _MT7921U_CAPABILITY_LISTS {
+    WIFI_BAND_INFO Bands[MT_MAX_BANDS];
+    WDI_PHY_TYPE BandPhys[MT_MAX_BANDS][MT_MAX_PHYS];
+    WDI_CHANNEL_MAPPING_ENTRY Channels[MT_MAX_BANDS][MT_MAX_CHANNELS_PER_BAND];
+    UINT32 Widths[MT_MAX_BANDS][8];
+    WIFI_PHY_INFO Phys[MT_MAX_PHYS];
+} MT7921U_CAPABILITY_LISTS;
 
 static NTSTATUS
 Mt7921uReportBandAndPhyCapabilities(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
+    /* Legacy rates in units of 0.5 Mbit/s */
+    static const uint8_t cckRates[] = { 2, 4, 11, 22 };
+    static const uint8_t ofdmRates[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
     const mt7921u_radio_profile_t *prof = &DevCtx->RadioProfile;
-    WIFI_BAND_INFO bandInfoList[MT_MAX_BANDS];
-    DOT11_PHY_TYPE bandPhyLists[MT_MAX_BANDS][MT_MAX_PHYS];
-    WDI_CHANNEL_MAPPING_ENTRY bandChannels[MT_MAX_BANDS][MT_MAX_CHANNELS_PER_BAND];
-    WIFI_PHY_INFO phyInfoList[MT_MAX_PHYS];
     WIFI_BAND_CAPABILITIES bandCaps;
     WIFI_PHY_CAPABILITIES phyCaps;
     NTSTATUS status;
 
-    RtlZeroMemory(bandInfoList, sizeof(bandInfoList));
-    RtlZeroMemory(bandPhyLists, sizeof(bandPhyLists));
-    RtlZeroMemory(bandChannels, sizeof(bandChannels));
-    RtlZeroMemory(phyInfoList, sizeof(phyInfoList));
+    /* About 25 KB: far too much for the kernel stack */
+    MT7921U_CAPABILITY_LISTS *l = (MT7921U_CAPABILITY_LISTS *)ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(*l), MT7921U_POOL_TAG);
+    if (l == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
-    /* 1. Populate WIFI_BAND_CAPABILITIES from RadioProfile */
-    for (uint32_t b = 0; b < prof->num_bands && b < MT_MAX_BANDS; b++) {
+    for (uint32_t b = 0; b < prof->num_bands; b++) {
         const mt_band_profile_t *bp = &prof->bands[b];
-        WIFI_BAND_INFO *wi = &bandInfoList[b];
+        WIFI_BAND_INFO *wi = &l->Bands[b];
 
         wi->BandID = Mt7921uToWdiBandId(bp->band_id);
         wi->BandState = bp->enabled ? TRUE : FALSE;
-
         wi->NumValidPhyTypes = bp->num_phy_types;
-        for (uint32_t p = 0; p < bp->num_phy_types && p < MT_MAX_PHYS; p++) {
-            bandPhyLists[b][p] = Mt7921uToDot11PhyType(bp->phy_types[p]);
+        for (uint32_t p = 0; p < bp->num_phy_types; p++) {
+            l->BandPhys[b][p] = Mt7921uToWdiPhyType(bp->phy_types[p]);
         }
-        wi->ValidPhyTypeList = bandPhyLists[b];
-
+        wi->ValidPhyTypeList = l->BandPhys[b];
         wi->NumValidChannelTypes = bp->num_channels;
-        for (uint32_t c = 0; c < bp->num_channels && c < MT_MAX_CHANNELS_PER_BAND; c++) {
-            bandChannels[b][c].ChannelNumber = bp->channels[c].channel_num;
-            bandChannels[b][c].ChannelCenterFrequency = bp->channels[c].center_freq_mhz;
+        for (uint32_t c = 0; c < bp->num_channels; c++) {
+            l->Channels[b][c].ChannelNumber = bp->channels[c].channel_num;
+            l->Channels[b][c].ChannelCenterFrequency = bp->channels[c].center_freq_mhz;
         }
-        wi->ValidChannelTypes = bandChannels[b];
-        wi->NumChannelWidths = bp->num_channel_widths_mhz;
-        wi->ChannelWidthList = (UINT32 *)bp->channel_widths_mhz;
+        wi->ValidChannelTypes = l->Channels[b];
+        for (uint32_t w = 0; w < bp->num_channel_widths_mhz && w < MT_ARRAY_SIZE(l->Widths[b]); w++) {
+            l->Widths[b][w] = bp->channel_widths_mhz[w];
+            wi->NumChannelWidths++;
+        }
+        wi->ChannelWidthList = l->Widths[b];
     }
 
-    WIFI_BAND_CAPABILITIES_INIT(&bandCaps);
+    RtlZeroMemory(&bandCaps, sizeof(bandCaps));
+    bandCaps.Size = sizeof(bandCaps);
     bandCaps.NumBands = prof->num_bands;
-    bandCaps.BandInfoList = bandInfoList;
-
+    bandCaps.BandInfoList = l->Bands;
     status = WifiDeviceSetBandCapabilities(DevCtx->WdfDevice, &bandCaps);
-    if (!NT_SUCCESS(status)) {
-        return status;
+
+    if (NT_SUCCESS(status)) {
+        for (uint32_t p = 0; p < prof->num_phys; p++) {
+            WIFI_PHY_INFO *info = &l->Phys[p];
+            const BOOLEAN isCck = prof->phys[p].phy_type == MT_PHY_HRDSSS_B;
+            const uint8_t *rates = isCck ? cckRates : ofdmRates;
+            const size_t count = isCck ? MT_ARRAY_SIZE(cckRates) : MT_ARRAY_SIZE(ofdmRates);
+
+            info->PhyType = Mt7921uToWdiPhyType(prof->phys[p].phy_type);
+            info->NumberDataRateEntries = count;
+            for (size_t i = 0; i < count; i++) {
+                info->DataRateList[i].DataRateFlag = (UINT8)(WDI_DATA_RATE_RX_RATE | WDI_DATA_RATE_TX_RATE);
+                info->DataRateList[i].DataRateValue = rates[i];
+            }
+        }
+        RtlZeroMemory(&phyCaps, sizeof(phyCaps));
+        phyCaps.Size = sizeof(phyCaps);
+        phyCaps.NumPhyTypes = prof->num_phys;
+        phyCaps.PhyInfoList = l->Phys;
+        status = WifiDeviceSetPhyCapabilities(DevCtx->WdfDevice, &phyCaps);
     }
 
-    /* 2. Populate WIFI_PHY_CAPABILITIES from RadioProfile */
-    for (uint32_t p = 0; p < prof->num_phys && p < MT_MAX_PHYS; p++) {
-        const mt_phy_profile_t *pp = &prof->phys[p];
-        WIFI_PHY_INFO *wpi = &phyInfoList[p];
-
-        wpi->PhyType = Mt7921uToDot11PhyType(pp->phy_type);
-        wpi->RSSI = -50;
-        wpi->MaxNumberOfTxSpatialStreams = pp->max_tx_streams;
-        wpi->MaxNumberOfRxSpatialStreams = pp->max_rx_streams;
-        wpi->CFPollable = FALSE;
-        wpi->MPDUMaxLength = pp->max_mpdu_bytes;
-        wpi->TempType = dot11_temp_type_1;
-        wpi->DiversitySupport = dot11_diversity_support_dynamic;
-    }
-
-    WIFI_PHY_CAPABILITIES_INIT(&phyCaps);
-    phyCaps.NumPhyTypes = prof->num_phys;
-    phyCaps.PhyInfoList = phyInfoList;
-
-    return WifiDeviceSetPhyCapabilities(DevCtx->WdfDevice, &phyCaps);
+    ExFreePoolWithTag(l, MT7921U_POOL_TAG);
+    return status;
 }
 
 _Use_decl_annotations_
@@ -269,37 +328,36 @@ Mt7921uReportWifiCapabilities(
     PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
-    static const DOT11_AUTH_CIPHER_PAIR unicastAlgos[] = {
+    /* Only what the station code can really negotiate and the key code can program */
+    static const DOT11_AUTH_CIPHER_PAIR dataAlgos[] = {
         { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_CCMP },
         { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_CCMP },
         { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_GCMP_256 }
+        { DOT11_AUTH_ALGO_WPA3_ENT,   DOT11_CIPHER_ALGO_CCMP }
     };
-    static const DOT11_AUTH_CIPHER_PAIR multicastDataAlgos[] = {
-        { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
-        { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_GCMP_256 }
-    };
-    static const DOT11_AUTH_CIPHER_PAIR multicastMgmtAlgos[] = {
+    static const DOT11_AUTH_CIPHER_PAIR mgmtAlgos[] = {
         { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_BIP },
         { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_BIP }
+        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_WPA3_ENT,   DOT11_CIPHER_ALGO_BIP }
     };
 
     WIFI_DEVICE_CAPABILITIES devCaps;
     WIFI_STATION_CAPABILITIES staCaps;
     NTSTATUS status;
+    const UINT8 streams = (DevCtx->NicCap.nss == 1u) ? 1 : 2;
 
     PAGED_CODE();
 
     WIFI_DEVICE_CAPABILITIES_INIT(&devCaps);
-    devCaps.HardwareRadioStateSupported = FALSE;
-    devCaps.FirmwareVersion = 1;
-    devCaps.NumInterfaceCombinations = 1;
-
+    devCaps.HardwareRadioState = TRUE; /* there is no radio switch on a USB adapter */
+    devCaps.SoftwareRadioState = DevCtx->SoftwareRadioOn;
+    (void)RtlStringCbCopyA((char *)devCaps.FirmwareVersion, sizeof(devCaps.FirmwareVersion), DevCtx->FirmwareVersion);
+    devCaps.ActionFramesSupported = FALSE;
+    devCaps.NumRxStreams = streams;
+    devCaps.NumTxStreams = streams;
+    devCaps.SAEAuthenticationSupported = DevCtx->RadioProfile.supports_wpa3_sae ? TRUE : FALSE;
     status = WifiDeviceSetDeviceCapabilities(DevCtx->WdfDevice, &devCaps);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -311,29 +369,21 @@ Mt7921uReportWifiCapabilities(
     }
 
     WIFI_STATION_CAPABILITIES_INIT(&staCaps);
-    staCaps.ScanSSIDListSize = 4;
+    staCaps.ScanSSIDListSize = MT_SCAN_MAX_SSIDS;
     staCaps.DesiredSSIDListSize = 1;
     staCaps.PrivacyExemptionListSize = MT_WDI_MAX_PRIVACY_EXEMPTIONS;
-    staCaps.KeyMappingTableSize = 16;
+    staCaps.KeyMappingTableSize = 1;
     staCaps.DefaultKeyTableSize = 4;
-    staCaps.WEPKeyValueMaxLength = 13;
-    staCaps.MaxNumPerSTA = 16;
+    staCaps.WEPKeyValueMaxLength = 0;
+    staCaps.MaxNumPerSTA = 4;
     staCaps.SupportedQOSFlags = 1;
-    staCaps.HostFIPSModeImplemented = FALSE;
     staCaps.MFPCapable = DevCtx->RadioProfile.supports_mfp ? TRUE : FALSE;
-    staCaps.AutoPowerSaveMode = FALSE;
-    staCaps.BSSListCacheManagement = FALSE;
-    staCaps.ConnectBSSSelectionOverride = FALSE;
-    staCaps.MaxNetworkOffloadListSize = 0;
-    staCaps.HESSIDConnectionSupported = FALSE;
-    staCaps.FTMAsResponder = FALSE;
-    staCaps.FTMAsInitiator = FALSE;
-    staCaps.NumSupportedUnicastAlgorithms = (UINT32)MT_ARRAY_SIZE(unicastAlgos);
-    staCaps.UnicastAlgorithmsList = (PDOT11_AUTH_CIPHER_PAIR)unicastAlgos;
-    staCaps.NumSupportedMulticastDataAlgorithms = (UINT32)MT_ARRAY_SIZE(multicastDataAlgos);
-    staCaps.MulticastDataAlgorithmsList = (PDOT11_AUTH_CIPHER_PAIR)multicastDataAlgos;
-    staCaps.NumSupportedMulticastMgmtAlgorithms = (UINT32)MT_ARRAY_SIZE(multicastMgmtAlgos);
-    staCaps.MulticastMgmtAlgorithmsList = (PDOT11_AUTH_CIPHER_PAIR)multicastMgmtAlgos;
+    staCaps.NumSupportedUnicastAlgorithms = (ULONG)MT_ARRAY_SIZE(dataAlgos);
+    staCaps.UnicastAlgorithmsList = (PDOT11_AUTH_CIPHER_PAIR)dataAlgos;
+    staCaps.NumSupportedMulticastDataAlgorithms = (ULONG)MT_ARRAY_SIZE(dataAlgos);
+    staCaps.MulticastDataAlgorithmsList = (PDOT11_AUTH_CIPHER_PAIR)dataAlgos;
+    staCaps.NumSupportedMulticastMgmtAlgorithms = (ULONG)MT_ARRAY_SIZE(mgmtAlgos);
+    staCaps.MulticastMgmtAlgorithmsList = (PDOT11_AUTH_CIPHER_PAIR)mgmtAlgos;
 
     return WifiDeviceSetStationCapabilities(DevCtx->WdfDevice, &staCaps);
 }

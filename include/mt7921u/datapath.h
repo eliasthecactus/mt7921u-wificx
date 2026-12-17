@@ -14,70 +14,180 @@
 
 #define MT_ETH_HDR_LEN             14u
 #define MT_ETH_TYPE_EAPOL          0x888eu
+#define MT_ETH_TYPE_MIN            0x0600u
 #define MT_DATAPATH_MAX_FRAME_LEN  1600u
-#define MT_RX_STAGING_RING_CAP     64u
+
+#define MT_RX_POOL_SLOTS           384u
+#define MT_RX_NUM_TIDS             8u
+#define MT_RX_REORDER_TIMEOUT_MS   100u
 
 typedef struct mt7921u_datapath_stats {
     uint64_t tx_packets;
     uint64_t tx_bytes;
+    uint64_t tx_multicast;
     uint64_t tx_errors;
     uint64_t rx_packets;
     uint64_t rx_bytes;
+    uint64_t rx_multicast;
     uint64_t rx_drops;
+    uint64_t rx_fcs_errors;
+    uint64_t rx_decrypt_ok;
+    uint64_t rx_decrypt_errors;
+    uint64_t rx_replays;
 } mt7921u_datapath_stats_t;
 
-typedef struct mt7921u_rx_frame_slot {
-    uint16_t len;
-    uint8_t data[MT_DATAPATH_MAX_FRAME_LEN];
-} mt7921u_rx_frame_slot_t;
-
-typedef struct mt7921u_rx_staging_ring {
-    uint32_t head;
-    uint32_t tail;
-    uint32_t count;
-    mt7921u_rx_frame_slot_t slots[MT_RX_STAGING_RING_CAP];
-} mt7921u_rx_staging_ring_t;
+/* ------------------------------------------------------------------ */
+/* Transmit                                                            */
+/* ------------------------------------------------------------------ */
 
 typedef struct mt7921u_data_tx_opts {
     uint16_t wlan_idx;
     uint8_t own_mac_idx;
     uint8_t tid;
-    uint8_t pid;
-    bool link_encrypted;
-    bool checksum_offload;
-    const mt_wdi_privacy_exemption_list_t *exemptions;
+    bool qos;              /* the BSS uses WMM */
+    bool protect;          /* a pairwise key is installed and the packet is not exempt */
+    bool hw_amsdu;
 } mt7921u_data_tx_opts_t;
 
-/* Map 802.11 WMM TID (0..7) to MT7921U USB Bulk-OUT endpoint & LMAC AC queue */
+typedef struct mt7921u_mgmt_tx_opts {
+    uint16_t wlan_idx;
+    uint8_t own_mac_idx;
+    bool protect;
+    bool is_2ghz;
+    uint8_t num_antennas;
+} mt7921u_mgmt_tx_opts_t;
+
+/* Map 802.11 TID (0..7) to the USB bulk-OUT endpoint and the LMAC queue */
 mt_usb_out_ep_t mt7921u_tid_to_usb_ep(uint8_t tid);
 uint8_t mt7921u_tid_to_lmac_q(uint8_t tid);
 
-/* Return true if an 802.3 Ethernet frame should be hardware-encrypted */
-bool mt7921u_eth_should_encrypt(
-    const uint8_t *eth_frame,
-    size_t eth_len,
-    bool link_encrypted,
-    const mt_wdi_privacy_exemption_list_t *exemptions
-);
+/* Bytes needed on the bulk pipe for a frame of `frame_len` bytes. */
+size_t mt7921u_usb_tx_size(size_t frame_len);
 
 /*
- * Wrap an 802.3 Ethernet frame with a 64-byte Connac2 TXD + 4-byte USB header +
- * 4-byte aligned zero tail ready for Bulk-OUT submission.
+ * Write the USB header and TXD in front of a frame that the caller already placed at
+ * `buf + MT_USB_TX_HEADROOM`, and zero the tail. Lets the datapath copy a packet only once.
  */
-mt_status_t mt7921u_build_usb_data_tx(
-    const uint8_t *eth_frame,
+#define MT_USB_TX_HEADROOM (MT_USB_HDR_SIZE + MT_USB_TXD_SIZE)
+mt_status_t mt7921u_finish_usb_data_tx(
+    uint8_t *buf,
+    size_t cap,
     size_t eth_len,
     const mt7921u_data_tx_opts_t *opts,
+    size_t *out_len,
+    mt_usb_out_ep_t *out_ep
+);
+
+/* Wrap an 802.11 management frame (sent at the lowest basic rate) for the bulk pipe. */
+mt_status_t mt7921u_build_usb_mgmt_tx(
+    const uint8_t *frame,
+    size_t frame_len,
+    const mt7921u_mgmt_tx_opts_t *opts,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
     mt_usb_out_ep_t *out_ep
 );
 
-/* RX staging ring operations (caller holds lock in multi-threaded kernel context) */
-void mt7921u_rx_ring_init(mt7921u_rx_staging_ring_t *ring);
-mt_status_t mt7921u_rx_ring_push(mt7921u_rx_staging_ring_t *ring, const uint8_t *frame, size_t len);
-mt_status_t mt7921u_rx_ring_pop(mt7921u_rx_staging_ring_t *ring, uint8_t *out_buf, size_t out_cap, size_t *out_len);
-uint32_t mt7921u_rx_ring_count(const mt7921u_rx_staging_ring_t *ring);
+/* ------------------------------------------------------------------ */
+/* Receive: conversion, protection policy, reordering                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Decide whether a frame that arrived without encryption may be passed up. Before the pairwise
+ * key exists only EAPOL and exempted ethertypes are; afterwards only exempted ones.
+ */
+bool mt7921u_rx_accept_plaintext(
+    uint16_t ethertype,
+    bool is_multicast,
+    bool key_installed,
+    const mt_wdi_privacy_exemption_list_t *exemptions
+);
+
+/*
+ * Produce an Ethernet frame from a received data frame, whether or not the hardware already
+ * translated its header. MT_ERR_UNSUPPORTED: not a data MSDU (null function, fragment, ...).
+ */
+mt_status_t mt7921u_rx_to_ethernet(
+    const uint8_t *payload,
+    size_t payload_len,
+    const mt7921u_rxd_info_t *info,
+    uint8_t *out_eth,
+    size_t out_cap,
+    size_t *out_len
+);
+
+typedef struct mt7921u_rx_meta {
+    bool is_multicast;
+    bool reorder;          /* unicast QoS data that has a usable sequence number */
+    uint8_t tid;
+    uint16_t seq;          /* 12-bit sequence number */
+    bool is_amsdu;
+    bool amsdu_last;
+    bool amsdu_first;
+    bool check_pn;         /* decrypted with a CCMP/GCMP key */
+    uint8_t key_id;
+    uint64_t pn;
+} mt7921u_rx_meta_t;
+
+typedef struct mt7921u_rx_slot {
+    uint16_t next;
+    uint16_t len;
+    mt7921u_rx_meta_t meta;
+    uint8_t data[MT_DATAPATH_MAX_FRAME_LEN];
+} mt7921u_rx_slot_t;
+
+typedef struct mt7921u_rx_tid {
+    bool active;
+    uint16_t head_seq;     /* next sequence number to deliver */
+    uint16_t win_size;
+    uint16_t first;        /* buffered frames, ascending sequence number */
+    uint64_t oldest_ms;
+} mt7921u_rx_tid_t;
+
+/*
+ * Received frames on their way to the network stack: a pool of slots, one delivery queue and a
+ * reorder window per block-ack session. About 620 KB; the caller holds a lock for every call.
+ */
+typedef struct mt7921u_rx_pool {
+    uint16_t free_first;
+    uint16_t ready_first;
+    uint16_t ready_last;
+    uint32_t ready_count;
+    mt7921u_rx_tid_t tids[MT_RX_NUM_TIDS];
+    uint64_t pairwise_pn[MT_RX_NUM_TIDS];
+    uint64_t group_pn[4];
+    uint64_t replays;
+    mt7921u_rx_slot_t slots[MT_RX_POOL_SLOTS];
+} mt7921u_rx_pool_t;
+
+void mt7921u_rx_pool_init(mt7921u_rx_pool_t *pool);
+
+/* Reserve a slot to receive into, or NULL when the stack is not keeping up. */
+mt7921u_rx_slot_t *mt7921u_rx_pool_alloc(mt7921u_rx_pool_t *pool);
+void mt7921u_rx_pool_free(mt7921u_rx_pool_t *pool, mt7921u_rx_slot_t *slot);
+
+/* Hand over a filled slot (len, meta and data set): it is queued, reordered or dropped. */
+void mt7921u_rx_pool_input(mt7921u_rx_pool_t *pool, mt7921u_rx_slot_t *slot, uint64_t now_ms);
+
+/* Next frame to deliver, still owned by the pool until mt7921u_rx_pool_pop. */
+const mt7921u_rx_slot_t *mt7921u_rx_pool_peek(const mt7921u_rx_pool_t *pool);
+void mt7921u_rx_pool_pop(mt7921u_rx_pool_t *pool);
+
+void mt7921u_rx_pool_ba_start(mt7921u_rx_pool_t *pool, uint8_t tid, uint16_t ssn, uint16_t win_size);
+void mt7921u_rx_pool_ba_stop(mt7921u_rx_pool_t *pool, uint8_t tid);
+
+/* Give up on missing frames that are overdue. Returns true when frames became ready. */
+/* Is any frame held back, so that mt7921u_rx_pool_tick must be called? */
+bool mt7921u_rx_pool_holds(const mt7921u_rx_pool_t *pool);
+
+bool mt7921u_rx_pool_tick(mt7921u_rx_pool_t *pool, uint64_t now_ms);
+
+/* Restart replay detection for a new key; `rsc` is the last packet number already used. */
+void mt7921u_rx_pool_set_pairwise_key(mt7921u_rx_pool_t *pool, uint64_t rsc);
+void mt7921u_rx_pool_set_group_key(mt7921u_rx_pool_t *pool, uint8_t key_id, uint64_t rsc);
+
+/* Drop every queued frame, session and counter (disconnect, reset). */
+void mt7921u_rx_pool_reset(mt7921u_rx_pool_t *pool);
 
 #endif /* MT7921U_DATAPATH_H */

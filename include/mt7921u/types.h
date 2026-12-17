@@ -104,6 +104,43 @@ static inline uint32_t mt_get_be32(const uint8_t *p)
            ((uint32_t)p[3]);
 }
 
+static inline void mt_put_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8u);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
+static inline void mt_put_be32(uint8_t *p, uint32_t v)
+{
+    mt_put_be16(p, (uint16_t)(v >> 16u));
+    mt_put_be16(p + 2, (uint16_t)(v & 0xffffu));
+}
+
+static inline bool mt_mac_is_broadcast(const uint8_t mac[6])
+{
+    return (mac[0] & mac[1] & mac[2] & mac[3] & mac[4] & mac[5]) == 0xffu;
+}
+
+static inline bool mt_mac_is_zero(const uint8_t mac[6])
+{
+    return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u;
+}
+
+static inline bool mt_mac_is_multicast(const uint8_t mac[6])
+{
+    return (mac[0] & 0x01u) != 0u;
+}
+
+static inline bool mt_mac_equal(const uint8_t a[6], const uint8_t b[6])
+{
+    for (int i = 0; i < 6; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 typedef enum mt_status {
     MT_OK = 0,
     MT_ERR_INVALID_ARG = -1,
