@@ -1,5 +1,8 @@
 # Windows 11 ARM64 Build, Test-Signing & Deployment Guide
 
+**Without a Windows build machine:** run the workflow **Test package** (GitHub → Actions) and download
+`mt7921u-ARM64-Debug` from the finished run. It is the package of section 3, so go on with section 4.
+
 ## 1. Prerequisites (Build Host)
 - **Visual Studio 2022** with:
   - Desktop development with C++
@@ -37,6 +40,10 @@ certutil -addstore TrustedPublisher .\mt7921u.cer
 pnputil /add-driver .\mt7921u.inf /install
 ```
 The firmware stays in the driver store, next to `mt7921u.sys`.
+
+To remove the driver again, look up its `oem<N>.inf` name with `pnputil /enum-drivers /class Net`, then run
+`pnputil /delete-driver oem<N>.inf /uninstall`. If Windows no longer starts, do this in Safe Mode. Remove the test
+certificate from both stores with `certutil -delstore <store> <serial number>`.
 
 Turn on Driver Verifier for the first runs, because this driver is new (`verifier /reset` turns it off):
 ```powershell
