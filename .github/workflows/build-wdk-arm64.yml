@@ -1,0 +1,27 @@
+name: Build & Verify MT7921U WiFiCx ARM64
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-unit-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug
+      - name: Build portable hardware core and tests
+        run: cmake --build build
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+  windows-wdk-arm64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate MSBuild
+        uses: microsoft/setup-msbuild@v2
+      - name: Build mt7921u.sys (ARM64)
+        run: |
+          msbuild vs\mt7921u.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /m

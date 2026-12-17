@@ -1,0 +1,120 @@
+;=============================================================================
+; mt7921u.inf
+; Windows 11 ARM64 / x64 WiFiCx + NetAdapterCx + KMDF Driver for MediaTek MT7921U
+;=============================================================================
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = mt7921u.cat
+DriverVer   = 12/16/2026,0.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = MT7921U_Devices,NTARM64.10.0...22000,NTamd64.10.0...22000
+
+;-----------------------------------------------------------------------------
+; Supported MT7921U / MT7902U USB Hardware IDs (Windows 11+ ARM64)
+;-----------------------------------------------------------------------------
+[MT7921U_Devices.NTARM64.10.0...22000]
+%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961
+%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961&MI_00
+%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902
+%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902&MI_00
+%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211
+%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211&MI_00
+%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060
+%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060&MI_00
+%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065
+%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065&MI_00
+%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107
+%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107&MI_00
+
+;-----------------------------------------------------------------------------
+; Supported MT7921U / MT7902U USB Hardware IDs (Windows 11+ x64)
+;-----------------------------------------------------------------------------
+[MT7921U_Devices.NTamd64.10.0...22000]
+%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961
+%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961&MI_00
+%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902
+%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902&MI_00
+%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211
+%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211&MI_00
+%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060
+%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060&MI_00
+%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065
+%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065&MI_00
+%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107
+%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107&MI_00
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+mt7921u.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir       = 13
+MT7921U_CopyFiles    = 13
+
+;-----------------------------------------------------------------------------
+; DDInstall
+;-----------------------------------------------------------------------------
+[MT7921U_Install.NT]
+Characteristics    = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+BusType            = 15   ; PNPBus (USB)
+*IfType            = 71   ; IF_TYPE_IEEE80211
+*MediaType         = 16   ; NdisMediumNative802_11
+*PhysicalMediaType = 9    ; NdisPhysicalMediumNative802_11
+*IfConnectorPresent = 1
+*ConnectionType    = 1    ; NET_IF_CONNECTION_DEDICATED
+*DirectionType     = 0    ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType        = 2    ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback  = 0
+AddReg             = MT7921U_Ndi_AddReg
+CopyFiles          = MT7921U_CopyFiles
+
+[MT7921U_CopyFiles]
+mt7921u.sys
+
+[MT7921U_Ndi_AddReg]
+HKR, Ndi,            Service,    0, "mt7921u"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet,vwifi"
+
+;-----------------------------------------------------------------------------
+; Services
+;-----------------------------------------------------------------------------
+[MT7921U_Install.NT.Services]
+AddService = mt7921u, 0x00000002, MT7921U_Service_Install
+
+[MT7921U_Service_Install]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\mt7921u.sys
+LoadOrderGroup = NDIS
+
+;-----------------------------------------------------------------------------
+; WDF Configuration (KMDF 1.33 for Windows 11)
+;-----------------------------------------------------------------------------
+[MT7921U_Install.NT.Wdf]
+KmdfService = mt7921u, MT7921U_WdfSect
+
+[MT7921U_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName          = "Open MT7921U WiFiCx Project"
+ManufacturerName      = "MediaTek MT7921U Community"
+DiskName              = "MT7921U WiFiCx Installation Media"
+ServiceDesc           = "MediaTek MT7921U WiFiCx ARM64 USB WLAN Driver"
+MT7921U.Generic.Desc  = "MediaTek MT7921U Wi-Fi 6/6E USB Adapter (WiFiCx)"
+MT7902U.Generic.Desc  = "MediaTek MT7902U Wi-Fi 6 USB Adapter (WiFiCx)"
+MT7921U.Comfast.Desc  = "Comfast CF-952AX MT7921U USB Wi-Fi Adapter (WiFiCx)"
+MT7921U.A8000.Desc    = "Netgear Nighthawk A8000 MT7921U USB Wi-Fi 6E Adapter (WiFiCx)"
+MT7921U.A7500.Desc    = "Netgear A7500 MT7921U USB Wi-Fi Adapter (WiFiCx)"
+MT7921U.TPLink.Desc   = "TP-Link Archer TXE50UH MT7921U USB Wi-Fi 6E Adapter (WiFiCx)"
