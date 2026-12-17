@@ -2,8 +2,8 @@
 
 Native **Windows 11 ARM64** kernel-mode Wi-Fi driver (**KMDF 1.33 + NetAdapterCx 2.2 + WiFiCx 1.0**) for **MediaTek MT7921U** (Connac2) USB Wi-Fi 6 / 6E adapters.
 
-> **Experimental.** The protocol code and a simulation of the whole driver pass their tests on macOS, and the Windows
-> sources type-check against the real WDK headers. The driver has **not yet been linked by the WDK or run on real
+> **Experimental.** The protocol code and a simulation of the whole driver pass their tests on macOS and Linux, and
+> the driver builds with the WDK for ARM64 and x64 (Release). It has **not yet been installed or run on real
 > hardware**. Expect to debug. Use a test machine.
 
 ## Supported Hardware (USB VID/PIDs)
