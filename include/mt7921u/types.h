@@ -9,7 +9,20 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+
+#if defined(_KERNEL_MODE)
+/* The WDK has no <stdint.h>, and the one from the compiler clashes with the kernel-mode CRT headers. */
+typedef signed char        int8_t;
+typedef short              int16_t;
+typedef int                int32_t;
+typedef long long          int64_t;
+typedef unsigned char      uint8_t;
+typedef unsigned short     uint16_t;
+typedef unsigned int       uint32_t;
+typedef unsigned long long uint64_t;
+#else
 #include <stdint.h>
+#endif
 
 #if defined(_MSC_VER)
 #define MT7921U_PACKED_BEGIN __pragma(pack(push, 1))

@@ -97,7 +97,7 @@ mt_status_t mt7921u_mcu_build_bss_basic_cmd(
     t[6] = link->omac_idx;
     t[7] = link->band_idx;
     mt_put_le32(t + 8u, MT_CONNECTION_INFRA_STA);
-    t[12] = connected ? 0u : 1u; /* conn_state: 0 = connected, 1 = disconnected */
+    t[12] = (uint8_t)(connected ? 0u : 1u); /* conn_state: 0 = connected, 1 = disconnected */
     t[13] = link->wmm_idx;
     memcpy(t + 14u, link->bssid, 6u);
     /* Broadcast TX index and "station" index are both the interface's own entry. */
@@ -585,7 +585,7 @@ mt_status_t mt7921u_mcu_build_sta_ba_cmd(mt7921u_mcu_seq_t *seq_gen, const mt792
     t[4] = ba->tid;
     t[5] = ba->is_tx ? (uint8_t)MT_BA_TYPE_ORIGINATOR : (uint8_t)MT_BA_TYPE_RECIPIENT;
     t[6] = ba->amsdu ? 1u : 0u;
-    t[7] = ba->enable ? (uint8_t)MT_BIT(ba->tid) : 0u; /* a bitmap of TIDs, not a flag */
+    t[7] = (uint8_t)(ba->enable ? MT_BIT(ba->tid) : 0u); /* a bitmap of TIDs, not a flag */
     mt_put_le16(t + 8u, ba->ssn);
     mt_put_le16(t + 10u, ba->win_size);
     return sta_send(seq_gen, &b, out_buf, out_cap, out_len, out_seq);

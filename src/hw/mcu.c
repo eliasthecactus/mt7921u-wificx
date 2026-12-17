@@ -116,7 +116,7 @@ mt_status_t mt7921u_mcu_build_usb_cmd(
         txd->ext_cid = (uint8_t)mt_field_get(MT_MCU_CMD_FIELD_EXT_ID, cmd);
 
         if (txd->ext_cid != 0u || (cmd & MT_MCU_CMD_FIELD_CE) != 0u) {
-            txd->set_query = (cmd & MT_MCU_CMD_FIELD_QUERY) ? MT_MCU_Q_QUERY : MT_MCU_Q_SET;
+            txd->set_query = (uint8_t)((cmd & MT_MCU_CMD_FIELD_QUERY) ? MT_MCU_Q_QUERY : MT_MCU_Q_SET);
             txd->ext_cid_ack = (txd->ext_cid != 0u) ? 1u : 0u;
         } else {
             txd->set_query = MT_MCU_Q_NA;
@@ -824,7 +824,7 @@ mt_status_t mt7921u_mcu_build_channel_switch_cmd(
     body[1] = params->center_ch;
     body[2] = params->bw;
     body[3] = params->tx_streams;
-    body[4] = set_rx_path ? (uint8_t)((1u << params->rx_streams) - 1u) : params->rx_streams;
+    body[4] = (uint8_t)(set_rx_path ? (1u << params->rx_streams) - 1u : params->rx_streams);
     body[5] = params->switch_reason;
     body[6] = params->band_idx;
     body[7] = 0u; /* center_ch2 */

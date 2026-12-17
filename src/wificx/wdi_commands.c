@@ -701,7 +701,7 @@ Mt7921uEvtWifiDeviceCreateAdapter(
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, MT_DATAPATH_MAX_FRAME_LEN, 1);
     NetAdapterSetDataPathCapabilities(adapter, &txCaps, &rxCaps);
 
-    devCtx->StationPortId = WifiAdapterGetPortId(adapter);
+    devCtx->StationPortId = (uint16_t)WifiAdapterGetPortId(adapter); /* 16 bits in every WDI header */
     devCtx->StationAdapter = adapter;
     WdfWaitLockRelease(devCtx->StateLock);
 

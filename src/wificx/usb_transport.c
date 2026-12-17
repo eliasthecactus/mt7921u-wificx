@@ -21,6 +21,8 @@ Mt7921uTriggerRecovery(
     PCSTR Reason
 )
 {
+    UNREFERENCED_PARAMETER(Reason); /* only traced, and release builds have no trace */
+
     /* BusHung stays set until the recovery has finished, so a failing recovery cannot re-arm itself. */
     if (InterlockedCompareExchange(&DevCtx->BusHung, MT7921U_BUS_HUNG, MT7921U_BUS_OK) == MT7921U_BUS_OK) {
         MT7921uTrace(DPFLTR_ERROR_LEVEL, "%s, resetting the adapter\n", Reason);
@@ -203,6 +205,8 @@ Mt7921uEvtReadersFailed(
 )
 {
     UNREFERENCED_PARAMETER(Pipe);
+    UNREFERENCED_PARAMETER(Status); /* only traced, as above */
+    UNREFERENCED_PARAMETER(UsbdStatus);
     MT7921uTrace(DPFLTR_WARNING_LEVEL, "Bulk-IN reader failed: 0x%08X (USBD 0x%08X)\n", Status, (ULONG)UsbdStatus);
     return TRUE; /* reset the pipe and go on reading */
 }
