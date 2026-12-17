@@ -59,10 +59,9 @@ WIFI_RAM_CODE_MT7961_1.bin        = 1,,
 WIFI_MT7902_patch_mcu_1_1_hdr.bin = 1,,
 WIFI_RAM_CODE_MT7902_1.bin        = 1,,
 
+; Everything stays in the driver store. The driver looks for the firmware next to mt7921u.sys.
 [DestinationDirs]
-DefaultDestDir       = 13
-MT7921U_CopyFiles    = 13
-MT7921U_Firmware     = 12,mt7921u ; System32\drivers\mt7921u, where the driver looks
+DefaultDestDir = 13
 
 ;-----------------------------------------------------------------------------
 ; DDInstall

@@ -45,7 +45,6 @@
 #include "mt7921u/wdi_tlv.h"
 
 #define MT7921U_POOL_TAG              '79TM'
-#define MT7921U_FW_DIR_PREFIX         L"\\SystemRoot\\System32\\drivers\\mt7921u\\"
 #define MT7921U_USB_CTRL_TIMEOUT_MS   300
 #define MT7921U_USB_BULK_TIMEOUT_MS   1000
 #define MT7921U_MCU_RESP_TIMEOUT_MS   3000

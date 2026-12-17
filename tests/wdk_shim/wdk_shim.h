@@ -143,19 +143,19 @@ void ExFreePoolWithTag(PVOID p, ULONG tag);
 #define RtlSecureZeroMemory(d, n) memset((d), 0, (n))
 WCHAR RtlUpcaseUnicodeChar(WCHAR c);
 void RtlInitUnicodeString(UNICODE_STRING *s, PCWSTR v);
-NTSTATUS RtlStringCchPrintfW(WCHAR *d, size_t n, const WCHAR *fmt, PCWSTR prefix, PCSTR name);
+NTSTATUS RtlStringCchPrintfW(WCHAR *d, size_t n, const WCHAR *fmt, PCSTR name);
 NTSTATUS RtlStringCchPrintfA(char *d, size_t n, const char *fmt, ...);
 NTSTATUS RtlStringCbCopyA(char *d, size_t n, const char *s);
 #define DECLARE_CONST_UNICODE_STRING(n, v) const UNICODE_STRING n = { sizeof(v) - sizeof(WCHAR), sizeof(v), (WCHAR *)v }
 #define DECLARE_UNICODE_STRING_SIZE(n, c) WCHAR n##_buffer[c]; UNICODE_STRING n = { 0, (c) * sizeof(WCHAR), n##_buffer }
 
-typedef struct { const UNICODE_STRING *ObjectName; } OBJECT_ATTRIBUTES;
+typedef struct { const UNICODE_STRING *ObjectName; HANDLE RootDirectory; } OBJECT_ATTRIBUTES;
 typedef struct { NTSTATUS Status; size_t Information; } IO_STATUS_BLOCK;
 typedef struct { LARGE_INTEGER EndOfFile; } FILE_STANDARD_INFORMATION;
 enum { FileStandardInformation };
 enum { GENERIC_READ = 1, SYNCHRONIZE = 2, OBJ_CASE_INSENSITIVE = 1, OBJ_KERNEL_HANDLE = 2, FILE_ATTRIBUTE_NORMAL = 0,
        FILE_SHARE_READ = 1, FILE_OPEN = 1, FILE_SYNCHRONOUS_IO_NONALERT = 1, FILE_NON_DIRECTORY_FILE = 2 };
-#define InitializeObjectAttributes(o, n, a, r, s) ((o)->ObjectName = (n))
+#define InitializeObjectAttributes(o, n, a, r, s) ((o)->ObjectName = (n), (o)->RootDirectory = (r))
 NTSTATUS ZwCreateFile(HANDLE *h, ULONG access, OBJECT_ATTRIBUTES *o, IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc, ULONG attr,
                       ULONG share, ULONG disposition, ULONG options, PVOID ea, ULONG ea_len);
 NTSTATUS ZwQueryInformationFile(HANDLE h, IO_STATUS_BLOCK *io, PVOID info, ULONG len, int cls);
@@ -188,6 +188,10 @@ void WdfObjectDelete(WDFOBJECT o);
 typedef enum { WdfPowerDeviceInvalid, WdfPowerDeviceD0, WdfPowerDeviceD1, WdfPowerDeviceD2, WdfPowerDeviceD3,
                WdfPowerDeviceD3Final } WDF_POWER_DEVICE_STATE;
 typedef struct { int unused; } DRIVER_OBJECT, *PDRIVER_OBJECT;
+enum { DriverDirectoryImage };
+NTSTATUS IoGetDriverDirectory(PDRIVER_OBJECT d, int type, ULONG flags, HANDLE *h);
+WDFDRIVER WdfGetDriver(void);
+PDRIVER_OBJECT WdfDriverWdmGetDriverObject(WDFDRIVER d);
 typedef NTSTATUS DRIVER_INITIALIZE(PDRIVER_OBJECT, PUNICODE_STRING);
 typedef NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(WDFDRIVER, PWDFDEVICE_INIT);
 typedef NTSTATUS EVT_WDF_DEVICE_PREPARE_HARDWARE(WDFDEVICE, WDFCMRESLIST, WDFCMRESLIST);

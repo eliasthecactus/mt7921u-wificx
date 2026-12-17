@@ -45,7 +45,7 @@ Mt7921uPollReg32(
 
 static NTSTATUS
 Mt7921uLoadFileFromDisk(
-    _In_ PCWSTR FullPath,
+    _In_ PCWSTR Name,
     _Outptr_result_bytebuffer_(*OutSize) uint8_t **OutData,
     _Out_ size_t *OutSize
 )
@@ -54,6 +54,7 @@ Mt7921uLoadFileFromDisk(
     OBJECT_ATTRIBUTES objAttr;
     IO_STATUS_BLOCK ioStatus;
     FILE_STANDARD_INFORMATION fileInfo;
+    HANDLE dirHandle = NULL;
     HANDLE fileHandle = NULL;
     uint8_t *buf = NULL;
     NTSTATUS status;
@@ -61,8 +62,14 @@ Mt7921uLoadFileFromDisk(
     *OutData = NULL;
     *OutSize = 0;
 
-    RtlInitUnicodeString(&fileName, FullPath);
-    InitializeObjectAttributes(&objAttr, &fileName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    /* The package stays in the driver store (DIRID 13), so the firmware is next to the .sys file. */
+    status = IoGetDriverDirectory(WdfDriverWdmGetDriverObject(WdfGetDriver()), DriverDirectoryImage, 0, &dirHandle);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlInitUnicodeString(&fileName, Name);
+    InitializeObjectAttributes(&objAttr, &fileName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, dirHandle, NULL);
 
     status = ZwCreateFile(
         &fileHandle,
@@ -77,6 +84,7 @@ Mt7921uLoadFileFromDisk(
         NULL,
         0
     );
+    ZwClose(dirHandle);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -134,14 +142,14 @@ Mt7921uLoadFirmwareFile(
     _Out_ size_t *OutSize
 )
 {
-    WCHAR path[128];
+    WCHAR name[64];
     NTSTATUS status;
 
     *OutData = NULL;
     *OutSize = 0;
-    status = RtlStringCchPrintfW(path, MT_ARRAY_SIZE(path), L"%ws%hs", MT7921U_FW_DIR_PREFIX, FileName);
+    status = RtlStringCchPrintfW(name, MT_ARRAY_SIZE(name), L"%hs", FileName);
     if (NT_SUCCESS(status)) {
-        status = Mt7921uLoadFileFromDisk(path, OutData, OutSize);
+        status = Mt7921uLoadFileFromDisk(name, OutData, OutSize);
     }
     if (!NT_SUCCESS(status)) {
         MT7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot load firmware file %s: 0x%08X\n", FileName, status);

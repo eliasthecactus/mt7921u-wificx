@@ -36,7 +36,7 @@ certutil -addstore Root .\mt7921u.cer
 certutil -addstore TrustedPublisher .\mt7921u.cer
 pnputil /add-driver .\mt7921u.inf /install
 ```
-Windows copies the firmware to `C:\Windows\System32\drivers\mt7921u\`.
+The firmware stays in the driver store, next to `mt7921u.sys`.
 
 Turn on Driver Verifier for the first runs, because this driver is new (`verifier /reset` turns it off):
 ```powershell

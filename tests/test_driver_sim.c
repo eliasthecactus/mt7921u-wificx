@@ -176,10 +176,14 @@ void RtlInitUnicodeString(UNICODE_STRING *s, PCWSTR v)
     s->MaximumLength = (USHORT)(s->Length + sizeof(WCHAR));
     s->Buffer = (WCHAR *)(uintptr_t)v;
 }
-NTSTATUS RtlStringCchPrintfW(WCHAR *d, size_t n, const WCHAR *fmt, PCWSTR prefix, PCSTR name)
+NTSTATUS RtlStringCchPrintfW(WCHAR *d, size_t n, const WCHAR *fmt, PCSTR name)
 {
-    (void)fmt;
-    return (swprintf(d, n, L"%ls%s", prefix, name) > 0) ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
+    size_t len = strlen(name);
+    assert(wcscmp(fmt, L"%hs") == 0 && len < n);
+    for (size_t i = 0; i <= len; i++) {
+        d[i] = (WCHAR)name[i];
+    }
+    return STATUS_SUCCESS;
 }
 NTSTATUS RtlStringCchPrintfA(char *d, size_t n, const char *fmt, ...)
 {
@@ -215,6 +219,18 @@ static void build_firmware(void)
     memcpy(t->fw_ver, "0001020304", 10u);
     memcpy(t->build_date, "20261216213000a", 15u);
 }
+static int g_driver_dir; /* open handles */
+WDFDRIVER WdfGetDriver(void) { return NULL; }
+PDRIVER_OBJECT WdfDriverWdmGetDriverObject(WDFDRIVER d) { (void)d; return NULL; }
+NTSTATUS IoGetDriverDirectory(PDRIVER_OBJECT d, int type, ULONG flags, HANDLE *h)
+{
+    (void)d;
+    passive();
+    assert(type == DriverDirectoryImage && flags == 0);
+    g_driver_dir++;
+    *h = &g_driver_dir;
+    return STATUS_SUCCESS;
+}
 NTSTATUS ZwCreateFile(HANDLE *h, ULONG access, OBJECT_ATTRIBUTES *o, IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc, ULONG attr,
                       ULONG share, ULONG disposition, ULONG options, PVOID ea, ULONG ea_len)
 {
@@ -223,7 +239,8 @@ NTSTATUS ZwCreateFile(HANDLE *h, ULONG access, OBJECT_ATTRIBUTES *o, IO_STATUS_B
     if (g_fw_files_missing) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    assert(wcsncmp(o->ObjectName->Buffer, MT7921U_FW_DIR_PREFIX, wcslen(MT7921U_FW_DIR_PREFIX)) == 0);
+    assert(o->RootDirectory == &g_driver_dir && g_driver_dir == 1);
+    assert(wcschr(o->ObjectName->Buffer, L'\\') == NULL);
     *h = (wcsstr(o->ObjectName->Buffer, L"patch") != NULL) ? g_patch : g_ram;
     return STATUS_SUCCESS;
 }
@@ -241,7 +258,14 @@ NTSTATUS ZwReadFile(HANDLE h, HANDLE ev, PVOID apc, PVOID apc_ctx, IO_STATUS_BLO
     io->Information = len;
     return STATUS_SUCCESS;
 }
-NTSTATUS ZwClose(HANDLE h) { (void)h; return STATUS_SUCCESS; }
+NTSTATUS ZwClose(HANDLE h)
+{
+    if (h == &g_driver_dir) {
+        g_driver_dir--;
+        assert(g_driver_dir == 0);
+    }
+    return STATUS_SUCCESS;
+}
 
 /* ---- KMDF ---- */
 NTSTATUS WdfDriverCreate(PDRIVER_OBJECT d, PCUNICODE_STRING p, PWDF_OBJECT_ATTRIBUTES a, WDF_DRIVER_CONFIG *c, WDFDRIVER *o)
