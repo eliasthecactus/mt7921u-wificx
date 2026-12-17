@@ -426,8 +426,8 @@ Mt7921uSetRxLists(
     _In_ size_t TlvLen
 )
 {
-    mt_wdi_privacy_exemption_list_t exemptions;
-    mt_wdi_multicast_list_t multicast;
+    mt_wdi_privacy_exemption_list_t exemptions = {0};
+    mt_wdi_multicast_list_t multicast = {0};
     KIRQL oldIrql;
 
     mt_status_t st = Multicast ? mt_wdi_decode_multicast_list(Tlvs, TlvLen, &multicast)
