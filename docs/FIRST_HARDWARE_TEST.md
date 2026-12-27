@@ -13,6 +13,10 @@ to expect, and what to record when something fails.
    `mt7921u-x64-Debug`. Packages expire after 30 days; run the workflow again for a new one.
 4. **Install it** as described in [DEPLOY_ARM64.md](DEPLOY_ARM64.md), sections 4 and 5. This works without an adapter.
 
+A virtual machine needs USB passthrough: in VMware Fusion, connect the adapter through **Virtual Machine → USB &
+Bluetooth**. This has not been tried with this driver yet. If the adapter disappears while the firmware starts, connect
+it again there, or use a real PC.
+
 ## 2. Check the adapter first
 
 The same product name can hide different chips. The USB ID decides:
@@ -66,6 +70,16 @@ No `driver.txt` lines at all: the driver was not loaded. Look at `usb.txt` (whic
 8. Sleep and wake.
 
 Record a new report at the first step that fails, and stop there: later steps depend on it.
+
+Where to look first, from what is known to be uncertain:
+
+| Symptom | First suspect |
+| :--- | :--- |
+| No networks at all, `Set up the MAC` was ok | The scan request or its "done" event (`src/hw/mcu.c`), then the country code |
+| Networks appear, but the access point never answers the first frame | Newer Linux versions reserve the channel first (`MCU_UNI_CMD(ROC)`); this driver only switches to it, as Linux 5.18 did |
+| Connected, but no address | The frame translation (`mt7921u_80211_to_ethernet`), then the keys |
+| The key handshake times out | The fixed rate and the header of EAPOL frames (`mt7921u_finish_usb_data_tx`) |
+| Slow, or it stalls after a while | Block ack and reordering (`src/hw/rx_pool.c`) |
 
 ## 5. After a blue screen
 

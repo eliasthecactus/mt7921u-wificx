@@ -59,7 +59,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Windows accepts the package into its driver store. No adapter is present, so the driver does not start.
+  # Windows accepts the package into its driver store, and the scripts work. No adapter is present, so the
+  # driver does not start.
   stage:
     needs: package
     runs-on: windows-2025
@@ -84,3 +85,18 @@ jobs:
           $names = (Get-ChildItem $dir.FullName).Name
           $names
           if (@($names -like 'WIFI_*.bin').Count -ne 4 -or $names -notcontains 'mt7921u.sys') { throw 'files are missing in the driver store' }
+      - name: install.ps1 refuses a machine that is not prepared
+        run: |
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File package\install.ps1 6>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 1 -or $out -notmatch 'STOP: (Secure Boot is on|Test signing is not active)') { throw "unexpected result $code" }
+          exit 0
+      - name: uninstall.ps1 removes everything
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File package\uninstall.ps1
+          if ($LASTEXITCODE) { throw "uninstall.ps1: $LASTEXITCODE" }
+          $thumbprint = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 (Resolve-Path package\mt7921u.cer).Path).Thumbprint
+          $left = @(Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object Thumbprint -eq $thumbprint)
+          $left += @(Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Directory -Filter 'mt7921u.inf_*')
+          if ($left) { throw "still there: $left" }
