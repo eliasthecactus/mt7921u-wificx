@@ -11,7 +11,7 @@ static EVT_WDF_USB_READER_COMPLETION_ROUTINE Mt7921uEvtCmdRespReadComplete;
 static EVT_WDF_USB_READER_COMPLETION_ROUTINE Mt7921uEvtDataRxReadComplete;
 static EVT_WDF_USB_READERS_FAILED Mt7921uEvtReadersFailed;
 
-#define MT7921U_RX_TRANSFER_BYTES  4096
+#define MT7921U_RX_TRANSFER_BYTES  16384 /* one frame each; an A-MSDU can be this large */
 #define MT7921U_RX_PENDING_READS   8
 
 _Use_decl_annotations_

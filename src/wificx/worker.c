@@ -213,6 +213,9 @@ Mt7921uEvtWorker(
         if (scanDone && scanSeq == devCtx->Sta->ScanSeqNum) { /* not one that was cancelled earlier */
             Mt7921uScanFinish(devCtx, STATUS_SUCCESS, FALSE);
         }
+        if (InterlockedExchange(&devCtx->RxFilterPending, 0) != 0) {
+            (void)Mt7921uSendRxFilter(devCtx);
+        }
         if (beaconLoss) {
             Mt7921uHandleBeaconLoss(devCtx);
         }

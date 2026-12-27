@@ -53,6 +53,7 @@
 /* TXD DW5 */
 #define MT_TXD5_ADD_BA              MT_BIT(14)
 #define MT_TXD5_PID                 MT_GENMASK(7, 0)
+#define MT_TX_PID_NO_STATUS         1u /* nobody waits for the status of this frame */
 #define MT_TXD5_TX_STATUS_FMT       MT_BIT(8)
 #define MT_TXD5_TX_STATUS_MCU       MT_BIT(9)
 #define MT_TXD5_TX_STATUS_HOST      MT_BIT(10)
@@ -64,8 +65,6 @@
 #define MT_TX_RATE_IDX              MT_GENMASK(5, 0)
 #define MT_TX_RATE_MODE_CCK             0u
 #define MT_TX_RATE_MODE_OFDM            1u
-#define MT_CCK_RATE_1M              0u
-#define MT_OFDM_RATE_6M             11u
 
 /* TXD DW7 */
 #define MT_TXD7_SPE_IDX             MT_GENMASK(15, 11)
@@ -116,6 +115,7 @@ typedef enum mt_tx_pkt_fmt {
 #define MT_RXD1_NORMAL_GROUP_4      MT_BIT(14)
 #define MT_RXD1_NORMAL_GROUP_5      MT_BIT(15)
 #define MT_RXD1_NORMAL_SEC_MODE     MT_GENMASK(20, 16)
+#define MT_SEC_MODE_BIP_CMAC_128    10u
 #define MT_RXD1_NORMAL_KEY_ID       MT_GENMASK(22, 21)
 #define MT_RXD1_NORMAL_CM           MT_BIT(23)
 #define MT_RXD1_NORMAL_CLM          MT_BIT(24)
@@ -184,8 +184,8 @@ typedef struct mt7921u_txd_params {
     bool request_tx_status;
     bool hw_amsdu;
     bool add_ba_req;        /* the frame is an ADDBA request for `tid` */
-    bool fixed_rate;        /* lowest basic rate of `is_2ghz`, for management and multicast */
-    bool is_2ghz;
+    bool fixed_rate;        /* send at `rate`, unaggregated: management frames and EAPOL */
+    uint16_t rate;          /* MT_TX_RATE_*, from mt7921u_lowest_basic_rate */
     uint8_t num_antennas;
 } mt7921u_txd_params_t;
 
@@ -203,6 +203,7 @@ typedef struct mt7921u_rxd_info {
     uint8_t key_id;
     bool hdr_translated_8023;
     bool decrypted;
+    bool bip_verified;      /* the chip checked the MIC of a group addressed management frame */
     bool fcs_error;
     bool mic_error;
     bool is_amsdu;
@@ -229,6 +230,12 @@ int8_t mt7921u_rcpi_to_rssi_dbm(uint8_t rcpi);
 
 /* Strongest chain, or -127 when the frame carried no signal information. */
 int8_t mt7921u_rxd_best_rssi(const mt7921u_rxd_info_t *info);
+
+/*
+ * The slowest rate that every station of the network has to support, as a MT_TX_RATE_* value.
+ * `rates` is the access point's list in units of 500 kbps, with bit 7 marking the basic rates.
+ */
+uint16_t mt7921u_lowest_basic_rate(const uint8_t *rates, size_t num_rates, bool is_2ghz);
 
 /* Encode a 64-byte Connac2 USB TXD (TXWI) into `out_txd[64]`. */
 mt_status_t mt7921u_encode_txd(

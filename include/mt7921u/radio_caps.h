@@ -80,6 +80,19 @@ mt_status_t mt7921u_build_radio_profile(
     mt7921u_radio_profile_t *out_profile
 );
 
+/* The channel in the profile, or NULL if the country does not allow it. */
+const mt_channel_def_t *mt7921u_find_channel(
+    const mt7921u_radio_profile_t *profile,
+    mt_band_id_t band,
+    uint8_t channel_num
+);
+
+/*
+ * Transmit power limit of the profile's country in units of 0.5 dBm. It also covers the centres
+ * of wide channels, and is lower where the law asks for power control that this driver lacks.
+ */
+int8_t mt7921u_max_tx_power(const mt7921u_radio_profile_t *profile, mt_band_id_t band, uint8_t channel_num);
+
 /* Compute center frequency in MHz for a channel number in the given band (0 if invalid). */
 uint16_t mt7921u_channel_to_freq_mhz(mt_band_id_t band, uint8_t channel_num);
 

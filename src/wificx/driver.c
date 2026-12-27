@@ -216,10 +216,10 @@ Mt7921uEvtDriverDeviceAdd(
      */
     WIFI_DEVICE_CONFIG_INIT(
         &wifiConfig,
-        WDI_VERSION_1_1_7,
+        MT7921U_WDI_VERSION,
         Mt7921uEvtWifiDeviceSendCommand,
         Mt7921uEvtWifiDeviceCreateAdapter,
-        NULL /* Wi-Fi Direct is not supported */
+        Mt7921uEvtWifiDeviceCreateWifiDirectDevice
     );
 
     status = WifiDeviceInitialize(wdfDevice, &wifiConfig);

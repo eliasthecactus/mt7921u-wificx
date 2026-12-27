@@ -82,11 +82,14 @@ enum {
     MT_MCU_CE_CMD_SET_PS_PROFILE  = 0x05,
     MT_MCU_CE_CMD_SET_RX_FILTER   = 0x0a,
     MT_MCU_CE_CMD_SET_CHAN_DOMAIN = 0x0f,
+    MT_MCU_CE_CMD_SET_BSS_ABORT   = 0x17,
     MT_MCU_CE_CMD_CANCEL_HW_SCAN  = 0x1b,
     MT_MCU_CE_CMD_SET_EDCA_PARMS  = 0x1d,
+    MT_MCU_CE_CMD_SET_RATE_TX_POWER = 0x5d,
     MT_MCU_CE_CMD_GET_NIC_CAPAB   = 0x8a,
     MT_MCU_CE_CMD_REG_READ        = 0xc0,
-    MT_MCU_CE_CMD_FWLOG_2_HOST    = 0xc5
+    MT_MCU_CE_CMD_FWLOG_2_HOST    = 0xc5,
+    MT_MCU_CE_CMD_CHIP_CONFIG     = 0xca
 };
 
 /* Extended command IDs */
@@ -205,7 +208,6 @@ enum {
 
 #define MT_CONNECTION_INFRA_STA           (MT_BIT(0) | MT_BIT(16))
 #define MT_CONNECTION_INFRA_AP            (MT_BIT(1) | MT_BIT(16))
-#define MT_CONNECTION_INFRA_BC            (MT_BIT(5) | MT_BIT(16))
 
 enum {
     MT_MCU_CIPHER_NONE         = 0,
@@ -601,6 +603,27 @@ mt_status_t mt7921u_mcu_build_channel_switch_cmd(
  * above. `connected` follows the 802.11 association, not port authorization.
  */
 #define MT_MCU_OUT_PARAMS uint8_t *out_buf, size_t out_cap, size_t *out_len, uint8_t *out_seq
+
+/* BSS_INFO for our interface without a connection. Follows DEV_INFO, and precedes it when disabling. */
+mt_status_t mt7921u_mcu_build_bss_init_cmd(
+    mt7921u_mcu_seq_t *seq_gen, uint16_t bmc_wlan_idx, bool enable, MT_MCU_OUT_PARAMS);
+
+/* Stop the firmware's power management of the BSS, once disconnected. */
+mt_status_t mt7921u_mcu_build_bss_abort_cmd(mt7921u_mcu_seq_t *seq_gen, uint8_t bss_idx, MT_MCU_OUT_PARAMS);
+
+/* A setting that the firmware takes as text. */
+mt_status_t mt7921u_mcu_build_chip_config_cmd(mt7921u_mcu_seq_t *seq_gen, const char *text, MT_MCU_OUT_PARAMS);
+
+/* Read a chip register through the firmware. */
+mt_status_t mt7921u_mcu_build_reg_read_cmd(mt7921u_mcu_seq_t *seq_gen, uint32_t addr, MT_MCU_OUT_PARAMS);
+
+/*
+ * The country's transmit power limits. Every band needs several commands: call this with
+ * `batch` = 0, 1, ... until it returns MT_ERR_UNSUPPORTED.
+ */
+mt_status_t mt7921u_mcu_build_tx_power_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_nic_capab_t *nic, const struct mt7921u_radio_profile *profile,
+    uint8_t band, uint32_t batch, MT_MCU_OUT_PARAMS);
 
 mt_status_t mt7921u_mcu_build_bss_basic_cmd(
     mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, bool connected, MT_MCU_OUT_PARAMS);

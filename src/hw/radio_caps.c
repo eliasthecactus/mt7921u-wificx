@@ -43,12 +43,13 @@ typedef struct reg_rule {
     bool unii3;
     bool active_5g;           /* non-DFS 5 GHz channels may be probed */
     uint8_t last_6g;          /* highest 6 GHz channel, 0 = band not allowed */
+    uint8_t max_dbm[6];       /* 2.4 GHz, channels 36 to 48, 52 to 64, 100 to 144, from 149, 6 GHz */
 } reg_rule_t;
 
-static const reg_rule_t g_reg_world = { 11u, true, true, true, false, 0u };
-static const reg_rule_t g_reg_etsi = { 13u, true, false, false, true, 93u };
-static const reg_rule_t g_reg_fcc = { 11u, false, true, true, true, 233u };
-static const reg_rule_t g_reg_japan = { 13u, true, true, false, true, 93u };
+static const reg_rule_t g_reg_world = { 11u, true, true, true, false, 0u, { 20u, 20u, 20u, 20u, 20u, 12u } };
+static const reg_rule_t g_reg_etsi = { 13u, true, false, false, true, 93u, { 20u, 23u, 20u, 26u, 13u, 23u } };
+static const reg_rule_t g_reg_fcc = { 11u, false, true, true, true, 233u, { 30u, 23u, 23u, 23u, 30u, 12u } };
+static const reg_rule_t g_reg_japan = { 13u, true, true, false, true, 93u, { 20u, 23u, 20u, 23u, 13u, 23u } };
 
 static const char g_etsi_countries[] =
     "ATBEBGCHCYCZDEDKEEESFIFRGBGRHRHUIEISITLILTLULVMTNLNOPLPTROSESISK";
@@ -67,6 +68,39 @@ static const reg_rule_t *find_rule(const uint8_t alpha2[2])
         }
     }
     return NULL;
+}
+
+const mt_channel_def_t *mt7921u_find_channel(
+    const mt7921u_radio_profile_t *profile,
+    mt_band_id_t band,
+    uint8_t channel_num
+)
+{
+    for (uint32_t b = 0u; profile != NULL && b < profile->num_bands; b++) {
+        const mt_band_profile_t *bp = &profile->bands[b];
+        for (uint32_t i = 0u; bp->band_id == band && i < bp->num_channels; i++) {
+            if (bp->channels[i].channel_num == channel_num) {
+                return &bp->channels[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+int8_t mt7921u_max_tx_power(const mt7921u_radio_profile_t *profile, mt_band_id_t band, uint8_t channel_num)
+{
+    const reg_rule_t *rule = (profile != NULL) ? find_rule(profile->alpha2) : NULL;
+    if (rule == NULL) {
+        rule = &g_reg_world;
+    }
+    uint32_t range = 0u;
+    if (band == MT_BAND_6GHZ) {
+        range = 5u;
+    } else if (band == MT_BAND_5GHZ) {
+        /* 50 is the centre of 36 to 64, where the lower limit counts */
+        range = (channel_num < 50u) ? 1u : (channel_num < 100u) ? 2u : (channel_num < 149u) ? 3u : 4u;
+    }
+    return (int8_t)(2u * rule->max_dbm[range]);
 }
 
 uint16_t mt7921u_channel_to_freq_mhz(mt_band_id_t band, uint8_t channel_num)

@@ -59,6 +59,7 @@
 #define MT7921U_TX_ENTRIES            128
 #define MT7921U_MAX_TX_QUEUES         8
 #define MT7921U_COMMAND_SLOTS         32
+#define MT7921U_WDI_VERSION           WDI_VERSION_1_1_10 /* the first one with SAE parameters */
 
 /* Values of BusHung */
 #define MT7921U_BUS_OK                0
@@ -193,10 +194,13 @@ typedef struct _MT7921U_DEVICE_CONTEXT {
     BOOLEAN RxPairwiseKey;
     BOOLEAN RxGroupKey;
     BOOLEAN RxNeedKey;                 /* the network is encrypted */
+    BOOLEAN RxDropAmsdu;               /* skip the rest of a forged A-MSDU */
     uint8_t RxOwnMac[6];
+    uint8_t RxBssid[6];
     mt_wdi_privacy_exemption_list_t PrivacyExemptions;
     uint32_t PacketFilterMask;
     mt_wdi_multicast_list_t MulticastList;
+    LONG RxFilterPending;              /* the worker has to tell the firmware about the filter */
 
     /* Transmit path (TxLock, except for the policy flags, which are single bytes) */
     KSPIN_LOCK TxLock;
@@ -209,6 +213,8 @@ typedef struct _MT7921U_DEVICE_CONTEXT {
     volatile BOOLEAN TxNeedKey;        /* the network is encrypted */
     volatile BOOLEAN TxQos;
     volatile BOOLEAN TxHwAmsdu;
+    uint8_t TxBssid[6];                /* these two only change while TxLinkUp is FALSE */
+    uint16_t TxMinRate;
 
     mt7921u_datapath_stats_t Stats;    /* interlocked */
     LONG BusHung;
@@ -310,6 +316,7 @@ NTSTATUS Mt7921uWfsysReset(_In_ PMT7921U_DEVICE_CONTEXT DevCtx);
 NTSTATUS Mt7921uDmaInit(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ BOOLEAN Resume);
 NTSTATUS Mt7921uSetMacEnable(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ BOOLEAN Enable);
 NTSTATUS Mt7921uSetDevInfo(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ BOOLEAN Enable);
+VOID Mt7921uSetTiming(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ BOOLEAN Is2Ghz, _In_ BOOLEAN ShortSlot);
 EVT_WDF_WORKITEM Mt7921uEvtRecoveryWorkItem;
 
 /* datapath_cx.c */
@@ -326,6 +333,8 @@ VOID Mt7921uDatapathSetKey(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ const mt792
 
 /* wdi_commands.c: commands from the OS and messages to it. StateLock held, PASSIVE_LEVEL. */
 EVT_WIFI_DEVICE_CREATE_ADAPTER Mt7921uEvtWifiDeviceCreateAdapter;
+EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE Mt7921uEvtWifiDeviceCreateWifiDirectDevice;
+NTSTATUS Mt7921uSendRxFilter(_In_ PMT7921U_DEVICE_CONTEXT DevCtx);
 VOID Mt7921uProcessCommand(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ WIFIREQUEST Request);
 VOID Mt7921uIndicate(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _In_ uint32_t MessageId, _In_ mt_status_t BuildStatus, _In_ size_t Len);
 VOID Mt7921uCompleteTask(_In_ PMT7921U_DEVICE_CONTEXT DevCtx, _Inout_ PMT7921U_TASK Task, _In_ NTSTATUS Status);

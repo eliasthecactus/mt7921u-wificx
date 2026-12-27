@@ -106,7 +106,7 @@ Mt7921uRespond(
     if (NT_SUCCESS(Status) &&
         (buf == NULL || mt_wdi_build_simple_response(Header, (uint32_t)Status, buf, outCap, &len) != MT_OK)) {
         WifiRequestSetBytesNeeded(Request, MT_WDI_MSG_HDR_SIZE);
-        Status = STATUS_BUFFER_TOO_SMALL;
+        Status = STATUS_BUFFER_OVERFLOW;
         len = 0;
     }
     WifiRequestComplete(Request, Status, (UINT)len);
@@ -129,7 +129,7 @@ Mt7921uRespondData(
         WifiRequestComplete(Request, STATUS_UNSUCCESSFUL, 0);
     } else if (Len > outCap) {
         WifiRequestSetBytesNeeded(Request, (UINT)Len);
-        WifiRequestComplete(Request, STATUS_BUFFER_TOO_SMALL, 0);
+        WifiRequestComplete(Request, STATUS_BUFFER_OVERFLOW, 0); /* asks for a larger buffer */
     } else {
         RtlCopyMemory(buf, DevCtx->Sta->IndBuf, Len);
         WifiRequestComplete(Request, STATUS_SUCCESS, (UINT)Len);
@@ -394,6 +394,47 @@ Mt7921uSetCipherKeys(
     return status;
 }
 
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uSendRxFilter(
+    PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_rx_filter_cmd(
+        &DevCtx->McuSeq, mt7921u_wdi_filter_to_fif(DevCtx->PacketFilterMask), MT_RX_FILTER_BIT_NONE, 0,
+        MT7921U_MCU_OUT(DevCtx));
+    return Mt7921uMcuSubmit(DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_RX_FILTER), st, FALSE, NULL, 0, NULL);
+}
+
+/* NetAdapterCx passes on which frames the network stack wants. PASSIVE_LEVEL, without StateLock. */
+_Use_decl_annotations_
+static VOID
+Mt7921uEvtAdapterSetReceiveFilter(
+    NETADAPTER Adapter,
+    NETRECEIVEFILTER ReceiveFilter
+)
+{
+    PMT7921U_DEVICE_CONTEXT devCtx = Mt7921uGetAdapterContext(Adapter)->DeviceCtx;
+    const SIZE_T count = NetReceiveFilterGetMulticastAddressCount(ReceiveFilter);
+    const NET_ADAPTER_LINK_LAYER_ADDRESS *list = NetReceiveFilterGetMulticastAddressList(ReceiveFilter);
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&devCtx->RxLock, &oldIrql);
+    /* The flags have the values of the WDI packet filter. */
+    devCtx->PacketFilterMask = (uint32_t)NetReceiveFilterGetPacketFilter(ReceiveFilter);
+    RtlZeroMemory(&devCtx->MulticastList, sizeof(devCtx->MulticastList));
+    for (SIZE_T i = 0; i < count && i < MT_WDI_MAX_MULTICAST_ADDRS; i++) {
+        RtlCopyMemory(devCtx->MulticastList.addrs[i], list[i].Address, 6);
+        devCtx->MulticastList.count++;
+    }
+    devCtx->MulticastList.overflow = count > MT_WDI_MAX_MULTICAST_ADDRS;
+    KeReleaseSpinLock(&devCtx->RxLock, oldIrql);
+
+    InterlockedExchange(&devCtx->RxFilterPending, 1);
+    WdfWorkItemEnqueue(devCtx->WorkerItem);
+}
+
 static NTSTATUS
 Mt7921uSetPacketFilter(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
@@ -410,12 +451,7 @@ Mt7921uSetPacketFilter(
     KeAcquireSpinLock(&DevCtx->RxLock, &oldIrql);
     DevCtx->PacketFilterMask = req.filter_mask;
     KeReleaseSpinLock(&DevCtx->RxLock, oldIrql);
-
-    Mt7921uMcuLock(DevCtx);
-    mt_status_t st = mt7921u_mcu_build_rx_filter_cmd(
-        &DevCtx->McuSeq, mt7921u_wdi_filter_to_fif(req.filter_mask), MT_RX_FILTER_BIT_NONE, 0,
-        MT7921U_MCU_OUT(DevCtx));
-    return Mt7921uMcuSubmit(DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_RX_FILTER), st, FALSE, NULL, 0, NULL);
+    return Mt7921uSendRxFilter(DevCtx);
 }
 
 static NTSTATUS
@@ -514,6 +550,11 @@ Mt7921uProcessCommand(
 
     if (buf == NULL || mt_wdi_parse_msg_hdr(buf, inLen, &hdr) != MT_OK) {
         WifiRequestComplete(Request, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+    if (outLen < MT_WDI_MSG_HDR_SIZE) { /* before any work is done, because the OS will try again */
+        WifiRequestSetBytesNeeded(Request, MT_WDI_MSG_HDR_SIZE);
+        WifiRequestComplete(Request, STATUS_BUFFER_OVERFLOW, 0);
         return;
     }
     const uint8_t *tlvs = buf + MT_WDI_MSG_HDR_SIZE;
@@ -643,6 +684,19 @@ Mt7921uEvtAdapterCleanup(
     }
 }
 
+/* No Wi-Fi Direct. The capabilities say so, but a missing callback could not. */
+_Use_decl_annotations_
+NTSTATUS
+Mt7921uEvtWifiDeviceCreateWifiDirectDevice(
+    WDFDEVICE Device,
+    WIFIDIRECT_DEVICE_INIT *WifiDirectDeviceInit
+)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(WifiDirectDeviceInit);
+    return STATUS_NOT_SUPPORTED;
+}
+
 /* Called by WiFiCx at PASSIVE_LEVEL without StateLock. */
 _Use_decl_annotations_
 NTSTATUS
@@ -657,6 +711,7 @@ Mt7921uEvtWifiDeviceCreateAdapter(
     NET_ADAPTER_LINK_LAYER_ADDRESS address;
     NET_ADAPTER_TX_CAPABILITIES txCaps;
     NET_ADAPTER_RX_CAPABILITIES rxCaps;
+    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES filterCaps;
     WIFI_ADAPTER_TX_DEMUX demux;
     WDF_OBJECT_ATTRIBUTES attrs;
     NETADAPTER adapter = NULL;
@@ -698,8 +753,15 @@ Mt7921uEvtWifiDeviceCreateAdapter(
     NetAdapterSetLinkLayerMtuSize(adapter, 1500);
 
     NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, MT7921U_MAX_TX_QUEUES);
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, MT_DATAPATH_MAX_FRAME_LEN, 1);
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, MT_DATAPATH_MAX_FRAME_LEN + MT_80211_OVERHEAD, 1);
     NetAdapterSetDataPathCapabilities(adapter, &txCaps, &rxCaps);
+
+    /* Without these, every attempt of the network stack to set its filter fails. */
+    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&filterCaps, Mt7921uEvtAdapterSetReceiveFilter);
+    filterCaps.SupportedPacketFilters = NetPacketFilterFlagDirected | NetPacketFilterFlagMulticast |
+                                        NetPacketFilterFlagAllMulticast | NetPacketFilterFlagBroadcast;
+    filterCaps.MaximumMulticastAddresses = MT_WDI_MAX_MULTICAST_ADDRS;
+    NetAdapterSetReceiveFilterCapabilities(adapter, &filterCaps);
 
     devCtx->StationPortId = (uint16_t)WifiAdapterGetPortId(adapter); /* 16 bits in every WDI header */
     devCtx->StationAdapter = adapter;

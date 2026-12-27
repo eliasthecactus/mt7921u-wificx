@@ -33,6 +33,46 @@ int8_t mt7921u_rxd_best_rssi(const mt7921u_rxd_info_t *info)
     return best;
 }
 
+/* 802.11b/g rates in units of 500 kbps, and what the chip calls them */
+static const struct {
+    uint8_t rate;
+    uint8_t mode;
+    uint8_t idx;
+} g_rates[] = {
+    { 2u, MT_TX_RATE_MODE_CCK, 0u },    { 4u, MT_TX_RATE_MODE_CCK, 1u },
+    { 11u, MT_TX_RATE_MODE_CCK, 2u },   { 22u, MT_TX_RATE_MODE_CCK, 3u },
+    { 12u, MT_TX_RATE_MODE_OFDM, 11u }, { 18u, MT_TX_RATE_MODE_OFDM, 15u },
+    { 24u, MT_TX_RATE_MODE_OFDM, 10u }, { 36u, MT_TX_RATE_MODE_OFDM, 14u },
+    { 48u, MT_TX_RATE_MODE_OFDM, 9u },  { 72u, MT_TX_RATE_MODE_OFDM, 13u },
+    { 96u, MT_TX_RATE_MODE_OFDM, 8u },  { 108u, MT_TX_RATE_MODE_OFDM, 12u },
+};
+#define NUM_CCK_RATES 4u
+
+uint16_t mt7921u_lowest_basic_rate(const uint8_t *rates, size_t num_rates, bool is_2ghz)
+{
+    const size_t first = is_2ghz ? 0u : NUM_CCK_RATES;
+    size_t best = MT_ARRAY_SIZE(g_rates);
+
+    for (uint8_t basic = 0x80u; rates != NULL && best == MT_ARRAY_SIZE(g_rates); basic = 0u) {
+        for (size_t i = first; i < best; i++) {
+            for (size_t j = 0u; j < num_rates; j++) {
+                if ((rates[j] & 0x7fu) == g_rates[i].rate && (rates[j] & basic) == basic) {
+                    best = i;
+                    break;
+                }
+            }
+        }
+        if (basic == 0u) {
+            break; /* no basic rate, and no usable one either */
+        }
+    }
+    if (best == MT_ARRAY_SIZE(g_rates)) {
+        best = first;
+    }
+    return (uint16_t)(mt_field_prep(MT_TX_RATE_MODE, g_rates[best].mode) |
+                      mt_field_prep(MT_TX_RATE_IDX, g_rates[best].idx));
+}
+
 mt_status_t mt7921u_encode_txd(
     const mt7921u_txd_params_t *params,
     uint8_t out_txd[MT_USB_TXD_SIZE]
@@ -107,12 +147,10 @@ mt_status_t mt7921u_encode_txd(
     }
 
     if (params->fixed_rate) {
-        const uint32_t rate = params->is_2ghz
-            ? (mt_field_prep(MT_TX_RATE_MODE, MT_TX_RATE_MODE_CCK) | mt_field_prep(MT_TX_RATE_IDX, MT_CCK_RATE_1M))
-            : (mt_field_prep(MT_TX_RATE_MODE, MT_TX_RATE_MODE_OFDM) | mt_field_prep(MT_TX_RATE_IDX, MT_OFDM_RATE_6M));
         dw2 |= MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD;
         dw3 |= MT_TXD3_BA_DISABLE;
-        dw6 |= MT_TXD6_FIXED_BW | mt_field_prep(MT_TXD6_TX_RATE, rate);
+        dw6 |= MT_TXD6_FIXED_BW | mt_field_prep(MT_TXD6_TX_RATE, params->rate);
+        dw7 &= ~MT_TXD7_HW_AMSDU;
         if (params->num_antennas > 1u) {
             dw7 |= mt_field_prep(MT_TXD7_SPE_IDX, MT_TXD7_SPE_2ANT);
         }
@@ -187,8 +225,11 @@ mt_status_t mt7921u_parse_rxd(
     out_info->fcs_error = ((dw1 & MT_RXD1_NORMAL_FCS_ERR) != 0u);
     out_info->mic_error = ((dw1 & (MT_RXD1_NORMAL_TKIP_MIC_ERR | MT_RXD1_NORMAL_ICV_ERR)) != 0u);
     out_info->key_id = (uint8_t)mt_field_get(MT_RXD1_NORMAL_KEY_ID, dw1);
-    out_info->decrypted = (out_info->sec_mode != 0u) &&
-                          ((dw1 & (MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM)) == 0u);
+    /* BIP protects the integrity of a frame, which keeps its number for the host to check. */
+    const bool security_ok = (out_info->sec_mode != 0u) &&
+                             ((dw1 & (MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM)) == 0u);
+    out_info->bip_verified = security_ok && out_info->sec_mode == MT_SEC_MODE_BIP_CMAC_128;
+    out_info->decrypted = security_ok && !out_info->bip_verified;
 
     out_info->bssid_idx = (uint8_t)mt_field_get(MT_RXD2_NORMAL_BSSID, dw2);
     out_info->tid = (uint8_t)mt_field_get(MT_RXD2_NORMAL_TID, dw2);
@@ -272,5 +313,17 @@ mt_status_t mt7921u_parse_rxd(
 
     out_info->payload_offset = offset;
     out_info->payload_len = total_len - offset;
+
+    /* A data frame that kept its 802.11 header brings these fields itself. */
+    const uint8_t *hdr = buf + offset;
+    if (!out_info->hdr_translated_8023 && out_info->payload_len >= 24u && (hdr[0] & 0x0cu) == 0x08u) {
+        out_info->has_fc = true;
+        out_info->frame_control = mt_get_le16(hdr);
+        out_info->seq_ctrl = mt_get_le16(hdr + 22u);
+        out_info->qos_ctrl = ((hdr[0] & 0x80u) != 0u && out_info->payload_len >= 26u) ? mt_get_le16(hdr + 24u) : 0u;
+    }
+    if (out_info->has_fc) {
+        out_info->tid = ((out_info->frame_control & 0x0080u) != 0u) ? (uint8_t)(out_info->qos_ctrl & 0x0fu) : 0u;
+    }
     return MT_OK;
 }

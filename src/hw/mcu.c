@@ -299,14 +299,14 @@ mt_status_t mt7921u_mcu_parse_nic_capab(
 
     for (uint16_t i = 0; i < n_element; i++) {
         if (payload_len - pos < 8u) {
-            return MT_ERR_BAD_FORMAT;
+            break; /* use what has arrived; the caller checks what it cannot do without */
         }
         uint32_t tlv_type = mt_get_le32(payload + pos);
         uint32_t tlv_len = mt_get_le32(payload + pos + 4u);
         pos += 8u;
 
         if ((size_t)tlv_len > payload_len - pos) {
-            return MT_ERR_BAD_FORMAT;
+            break;
         }
 
         const uint8_t *v = payload + pos;
@@ -975,4 +975,102 @@ mt_status_t mt7921u_mcu_build_rts_threshold_cmd(
     mt_put_le32(body + 8u, 2u);
     return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_PROTECT_CTRL), body, sizeof(body),
                                      out_buf, out_cap, out_len, out_seq, NULL);
+}
+
+mt_status_t mt7921u_mcu_build_bss_abort_cmd(mt7921u_mcu_seq_t *seq_gen, uint8_t bss_idx, MT_MCU_OUT_PARAMS)
+{
+    const uint8_t body[4] = { bss_idx, 0u, 0u, 0u };
+    return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_BSS_ABORT), body, sizeof(body),
+                                     out_buf, out_cap, out_len, out_seq, NULL);
+}
+
+mt_status_t mt7921u_mcu_build_chip_config_cmd(mt7921u_mcu_seq_t *seq_gen, const char *text, MT_MCU_OUT_PARAMS)
+{
+    /* id, type, response type, data size and a reserved field, all zero, then the text */
+    uint8_t body[8u + 320u];
+    const size_t len = (text != NULL) ? strlen(text) : 0u;
+    if (len == 0u || len >= sizeof(body) - 8u) {
+        return MT_ERR_INVALID_ARG;
+    }
+    memset(body, 0, sizeof(body));
+    memcpy(body + 8u, text, len);
+    return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_CE_CMD(MT_MCU_CE_CMD_CHIP_CONFIG), body, sizeof(body),
+                                     out_buf, out_cap, out_len, out_seq, NULL);
+}
+
+mt_status_t mt7921u_mcu_build_reg_read_cmd(mt7921u_mcu_seq_t *seq_gen, uint32_t addr, MT_MCU_OUT_PARAMS)
+{
+    uint8_t body[8] = { 0u };
+    mt_put_le32(body, addr);
+    return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_CE_QUERY(MT_MCU_CE_CMD_REG_READ), body, sizeof(body),
+                                     out_buf, out_cap, out_len, out_seq, NULL);
+}
+
+/* All centres of 20, 40, 80 and 160 MHz channels, as the firmware expects them */
+static const uint8_t g_power_2ghz[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+static const uint8_t g_power_5ghz[] = {
+    36,  38,  40,  42,  44,  46,  48,  50,  52,  54,  56,  58,  60,  62,  64,  100, 102, 104, 106, 108,
+    110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 132, 134, 136, 138, 140, 142, 144, 149, 151, 153,
+    155, 157, 159, 161, 165, 169, 173, 177
+};
+static const uint8_t g_power_6ghz[] = {
+    1,   3,   5,   7,   9,   11,  13,  15,  17,  19,  21,  23,  25,  27,  29,  33,  35,  37,  39,  41,
+    43,  45,  47,  49,  51,  53,  55,  57,  59,  61,  65,  67,  69,  71,  73,  75,  77,  79,  81,  83,
+    85,  87,  89,  91,  93,  97,  99,  101, 103, 105, 107, 109, 111, 113, 115, 117, 119, 121, 123, 125,
+    129, 131, 133, 135, 137, 139, 141, 143, 145, 147, 149, 151, 153, 155, 157, 161, 163, 165, 167, 169,
+    171, 173, 175, 177, 179, 181, 183, 185, 187, 189, 193, 195, 197, 199, 201, 203, 205, 207, 209, 211,
+    213, 215, 217, 219, 221, 225, 227, 229, 233
+};
+
+mt_status_t mt7921u_mcu_build_tx_power_cmd(
+    mt7921u_mcu_seq_t *seq_gen, const mt7921u_nic_capab_t *nic, const struct mt7921u_radio_profile *profile,
+    uint8_t band, uint32_t batch, MT_MCU_OUT_PARAMS)
+{
+    enum { HDR = 44, RECORD = 162, PER_BATCH = 8, VHT_START = 4 + 8 + 17, VHT_BLOCK = 12 };
+    const uint8_t *list = NULL;
+    size_t count = 0u;
+
+    if (nic == NULL || profile == NULL) {
+        return MT_ERR_INVALID_ARG;
+    }
+    if (band == (uint8_t)MT_BAND_2GHZ && nic->has_2ghz) {
+        list = g_power_2ghz;
+        count = sizeof(g_power_2ghz);
+    } else if (band == (uint8_t)MT_BAND_5GHZ && nic->has_5ghz) {
+        list = g_power_5ghz;
+        count = sizeof(g_power_5ghz);
+    } else if (band == (uint8_t)MT_BAND_6GHZ && nic->has_6ghz) {
+        list = g_power_6ghz;
+        count = sizeof(g_power_6ghz);
+    }
+    const size_t first = (size_t)batch * PER_BATCH;
+    if (first >= count) {
+        return MT_ERR_UNSUPPORTED;
+    }
+    const size_t n = (count - first < PER_BATCH) ? count - first : PER_BATCH;
+    const uint8_t last_band = nic->has_6ghz ? (uint8_t)MT_BAND_6GHZ
+                            : nic->has_5ghz ? (uint8_t)MT_BAND_5GHZ : (uint8_t)MT_BAND_2GHZ;
+
+    uint8_t body[HDR + (PER_BATCH * RECORD)];
+    memset(body, 0, HDR);
+    body[4] = (uint8_t)n;
+    body[5] = (uint8_t)(band + 1u);
+    body[6] = (band == last_band && first + n == count) ? 1u : 0u; /* the last message of all */
+    memcpy(body + 8u, profile->alpha2, 2u);
+
+    for (size_t i = 0u; i < n; i++) {
+        /* Channel, then the limit of each rate: CCK, OFDM, HT, four VHT widths, seven HE unit sizes */
+        uint8_t *r = body + HDR + (i * RECORD);
+        const uint8_t ch = list[first + i];
+        r[0] = ch;
+        memset(r + 1u, (uint8_t)mt7921u_max_tx_power(profile, (mt_band_id_t)band, ch), RECORD - 1u);
+        if (band != (uint8_t)MT_BAND_2GHZ) {
+            memset(r + 1u, 127, 4u); /* no CCK there */
+        }
+        for (size_t w = 0u; w < 4u; w++) {
+            memset(r + 1u + VHT_START + (w * VHT_BLOCK) + 10u, 127, 2u); /* only 10 VHT rates */
+        }
+    }
+    return mt7921u_mcu_build_usb_cmd(seq_gen, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_RATE_TX_POWER), body,
+                                     HDR + (n * RECORD), out_buf, out_cap, out_len, out_seq, NULL);
 }

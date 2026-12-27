@@ -181,6 +181,37 @@ static void test_radio_profile_builder(void)
         assert(prof.bands[1].channels[i].passive_only == true);
     }
 
+    /* Transmit power limits, in 0.5 dBm. A channel that spans two ranges gets the lower limit. */
+    assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"CH", &prof) == MT_OK);
+    assert(mt7921u_max_tx_power(&prof, MT_BAND_2GHZ, 6u) == 40 && mt7921u_max_tx_power(&prof, MT_BAND_5GHZ, 36u) == 46);
+    assert(mt7921u_max_tx_power(&prof, MT_BAND_5GHZ, 50u) == 40 && mt7921u_max_tx_power(&prof, MT_BAND_5GHZ, 149u) == 26);
+    assert(mt7921u_max_tx_power(NULL, MT_BAND_6GHZ, 5u) == 24);
+    assert(mt7921u_find_channel(&prof, MT_BAND_5GHZ, 100u)->dfs_required && !mt7921u_find_channel(&prof, MT_BAND_5GHZ, 36u)->dfs_required);
+    assert(mt7921u_find_channel(&prof, MT_BAND_5GHZ, 149u) == NULL && mt7921u_find_channel(&prof, MT_BAND_2GHZ, 36u) == NULL);
+
+    /* The firmware gets them for every band, eight channels at a time. */
+    mt7921u_mcu_seq_t seq = { 0 };
+    uint8_t cmd[2048];
+    size_t len = 0u;
+    uint8_t s = 0u;
+    const uint8_t *body = cmd + 4u + sizeof(mt7921u_mcu_txd_t);
+    static const uint32_t batches[3] = { 2u, 6u, 14u };
+    for (uint8_t band = 0u; band < 3u; band++) {
+        for (uint32_t n = 0u; n < batches[band]; n++) {
+            assert(mt7921u_mcu_build_tx_power_cmd(&seq, &cap, &prof, band, n, cmd, sizeof(cmd), &len, &s) == MT_OK);
+            assert(((const mt7921u_mcu_txd_t *)(cmd + 4u))->cid == 0x5du && body[5] == band + 1u && memcmp(body + 8u, "CH", 3u) == 0);
+            assert(body[6] == ((band == 2u && n == 13u) ? 1u : 0u)); /* the very last message */
+        }
+        assert(mt7921u_mcu_build_tx_power_cmd(&seq, &cap, &prof, band, batches[band], cmd, sizeof(cmd), &len, &s) == MT_ERR_UNSUPPORTED);
+    }
+    assert(mt7921u_mcu_build_tx_power_cmd(&seq, &cap, &prof, 0u, 1u, cmd, sizeof(cmd), &len, &s) == MT_OK);
+    assert(body[4] == 6u && body[44] == 9u && body[45] == 40u && body[44u + 162u] == 10u); /* channels 9 to 14 */
+    assert(mt7921u_mcu_build_tx_power_cmd(&seq, &cap, &prof, 1u, 0u, cmd, sizeof(cmd), &len, &s) == MT_OK);
+    const uint8_t *r = body + 44u;
+    assert(body[4] == 8u && r[0] == 36u && r[1] == 127u && r[4] == 127u && r[5] == 46u); /* no CCK, then OFDM */
+    assert(r[1u + 29u + 9u] == 46u && r[1u + 29u + 10u] == 127u && r[1u + 29u + 11u] == 127u && r[1u + 29u + 12u] == 46u);
+    assert(r[161] == 46u);
+
     /* Dual-band Wi-Fi 6 MT7921U (no 6 GHz) */
     cap.has_6ghz = false;
     assert(mt7921u_build_radio_profile(&cap, (const uint8_t *)"US", &prof) == MT_OK);

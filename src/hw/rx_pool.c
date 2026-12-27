@@ -43,7 +43,9 @@ void mt7921u_rx_pool_reset(mt7921u_rx_pool_t *pool)
         pool->tids[i].first = NIL;
         pool->pairwise_pn[i] = 0u;
     }
+    pool->pairwise_mgmt_pn = 0u;
     memset(pool->group_pn, 0, sizeof(pool->group_pn));
+    memset(pool->igtk_pn, 0, sizeof(pool->igtk_pn));
 }
 
 void mt7921u_rx_pool_init(mt7921u_rx_pool_t *pool)
@@ -81,7 +83,7 @@ static bool pn_is_fresh(mt7921u_rx_pool_t *pool, const mt7921u_rx_meta_t *m)
     if (!m->check_pn) {
         return true;
     }
-    uint64_t *last = m->is_multicast ? &pool->group_pn[m->key_id & 3u] : &pool->pairwise_pn[m->tid & 7u];
+    uint64_t *last = m->is_multicast ? &pool->group_pn[m->key_id & 3u][m->tid & 7u] : &pool->pairwise_pn[m->tid & 7u];
     if (m->pn > *last || (m->pn == *last && m->is_amsdu && !m->amsdu_first)) {
         *last = m->pn;
         return true;
@@ -140,6 +142,29 @@ static void release_in_order(mt7921u_rx_pool_t *pool, mt7921u_rx_tid_t *t)
     }
 }
 
+/*
+ * The chip delivers the subframes of an A-MSDU back to back, so a frame with another number ends
+ * one whose last subframe was lost or not marked. Without this the window would wait for it.
+ */
+static void close_amsdu(mt7921u_rx_pool_t *pool, mt7921u_rx_tid_t *t)
+{
+    t->amsdu_open = false;
+    if (t->head_seq == t->amsdu_seq) {
+        t->head_seq = (uint16_t)((t->head_seq + 1u) & SEQ_MASK);
+        release_in_order(pool, t);
+        return;
+    }
+    mt7921u_rx_slot_t *last = NULL;
+    for (uint16_t i = t->first; i != NIL; i = pool->slots[i].next) {
+        if (pool->slots[i].meta.seq == t->amsdu_seq) {
+            last = &pool->slots[i];
+        }
+    }
+    if (last != NULL) {
+        last->meta.amsdu_last = true;
+    }
+}
+
 void mt7921u_rx_pool_input(mt7921u_rx_pool_t *pool, mt7921u_rx_slot_t *slot, uint64_t now_ms)
 {
     if (pool == NULL || slot == NULL) {
@@ -152,10 +177,20 @@ void mt7921u_rx_pool_input(mt7921u_rx_pool_t *pool, mt7921u_rx_slot_t *slot, uin
         return;
     }
 
+    if (t->amsdu_open && m->seq != t->amsdu_seq) {
+        close_amsdu(pool, t);
+    }
     if (seq_less(m->seq, t->head_seq)) {
-        mt7921u_rx_pool_free(pool, slot); /* already delivered, or given up on */
+        if (!t->started) {
+            deliver(pool, slot); /* sent before the session began */
+        } else {
+            mt7921u_rx_pool_free(pool, slot); /* already delivered, or given up on */
+        }
         return;
     }
+    t->started = true;
+    t->amsdu_open = m->is_amsdu && !m->amsdu_last;
+    t->amsdu_seq = m->seq;
     if (seq_sub(m->seq, t->head_seq) >= t->win_size) {
         release_before(pool, t, (uint16_t)((m->seq + 1u - t->win_size) & SEQ_MASK));
     }
@@ -221,6 +256,21 @@ void mt7921u_rx_pool_ba_stop(mt7921u_rx_pool_t *pool, uint8_t tid)
         deliver(pool, tid_take_first(pool, t));
     }
     t->active = false;
+    t->started = false;
+    t->amsdu_open = false;
+}
+
+void mt7921u_rx_pool_bar(mt7921u_rx_pool_t *pool, uint8_t tid, uint16_t ssn)
+{
+    if (pool == NULL || tid >= MT_RX_NUM_TIDS || !pool->tids[tid].active) {
+        return;
+    }
+    mt7921u_rx_tid_t *t = &pool->tids[tid];
+    ssn &= SEQ_MASK;
+    if (seq_less(t->head_seq, ssn)) { /* never backwards */
+        release_before(pool, t, ssn);
+        release_in_order(pool, t);
+    }
 }
 
 void mt7921u_rx_pool_ba_start(mt7921u_rx_pool_t *pool, uint8_t tid, uint16_t ssn, uint16_t win_size)
@@ -253,7 +303,8 @@ bool mt7921u_rx_pool_tick(mt7921u_rx_pool_t *pool, uint64_t now_ms)
     const uint32_t before = pool->ready_count;
     for (uint32_t i = 0u; i < MT_RX_NUM_TIDS; i++) {
         mt7921u_rx_tid_t *t = &pool->tids[i];
-        if (t->first != NIL && now_ms - t->oldest_ms >= MT_RX_REORDER_TIMEOUT_MS) {
+        const uint64_t timeout = (i >= 4u) ? MT_RX_REORDER_TIMEOUT_AV_MS : MT_RX_REORDER_TIMEOUT_MS;
+        if (t->first != NIL && now_ms - t->oldest_ms >= timeout) {
             release_before(pool, t, pool->slots[t->first].meta.seq);
             release_in_order(pool, t);
             t->oldest_ms = now_ms;
@@ -268,12 +319,59 @@ void mt7921u_rx_pool_set_pairwise_key(mt7921u_rx_pool_t *pool, uint64_t rsc)
         for (uint32_t i = 0u; i < MT_RX_NUM_TIDS; i++) {
             pool->pairwise_pn[i] = rsc;
         }
+        pool->pairwise_mgmt_pn = rsc;
     }
 }
 
 void mt7921u_rx_pool_set_group_key(mt7921u_rx_pool_t *pool, uint8_t key_id, uint64_t rsc)
 {
-    if (pool != NULL) {
-        pool->group_pn[key_id & 3u] = rsc;
+    for (uint32_t i = 0u; pool != NULL && i < MT_RX_NUM_TIDS; i++) {
+        pool->group_pn[key_id & 3u][i] = rsc;
     }
+}
+
+void mt7921u_rx_pool_set_igtk(mt7921u_rx_pool_t *pool, uint8_t key_id, uint64_t rsc)
+{
+    if (pool != NULL && (key_id == 4u || key_id == 5u)) {
+        pool->igtk_pn[key_id - 4u] = rsc;
+    }
+}
+
+bool mt7921u_rx_pool_mgmt_is_protected(
+    mt7921u_rx_pool_t *pool,
+    const mt7921u_rxd_info_t *info,
+    const uint8_t *frame,
+    size_t len
+)
+{
+    uint64_t *last = NULL;
+    uint64_t pn = 0u;
+
+    if (pool == NULL || info == NULL || frame == NULL) {
+        return false;
+    }
+    if (info->decrypted) {
+        if (!info->has_pn) {
+            return true;
+        }
+        last = &pool->pairwise_mgmt_pn;
+        pn = info->pn;
+    } else if (info->bip_verified && len >= 24u + 18u) {
+        /* Management MIC element at the end: ID 76, length 16, key ID, number, MIC */
+        const uint8_t *mme = frame + len - 18u;
+        const uint16_t key_id = mt_get_le16(mme + 2u);
+        if (mme[0] != 76u || mme[1] != 16u || (key_id != 4u && key_id != 5u)) {
+            return false;
+        }
+        last = &pool->igtk_pn[key_id - 4u];
+        pn = (uint64_t)mt_get_le32(mme + 4u) | ((uint64_t)mt_get_le16(mme + 8u) << 32u);
+    } else {
+        return false;
+    }
+    if (pn <= *last) {
+        pool->replays++;
+        return false;
+    }
+    *last = pn;
+    return true;
 }

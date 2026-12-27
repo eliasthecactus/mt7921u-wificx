@@ -88,6 +88,7 @@ typedef const UNICODE_STRING *PCUNICODE_STRING;
 #define STATUS_IO_DEVICE_ERROR            NTS(0xC0000185u)
 #define STATUS_DEVICE_PROTOCOL_ERROR      NTS(0xC0000186u)
 #define STATUS_DEVICE_BUSY                NTS(0x80000011u)
+#define STATUS_BUFFER_OVERFLOW            NTS(0x80000005u)
 #define STATUS_TIMEOUT                    NTS(0x102)
 
 /* ---- Debug output ---- */
@@ -152,6 +153,7 @@ PVOID ExAllocatePool2(uint64_t flags, SIZE_T size, ULONG tag);
 void ExFreePoolWithTag(PVOID p, ULONG tag);
 
 #define RtlCopyMemory(d, s, n) memcpy((d), (s), (n))
+#define RtlMoveMemory(d, s, n) memmove((d), (s), (n))
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
 #define RtlSecureZeroMemory(d, n) memset((d), 0, (n))
 WCHAR RtlUpcaseUnicodeChar(WCHAR c);
@@ -357,6 +359,7 @@ static inline NET_PACKET_WIFI_EXEMPTION_ACTION *WifiExtensionGetExemptionAction(
 {
     return (NET_PACKET_WIFI_EXEMPTION_ACTION *)e->Data + i;
 }
+typedef void EVT_PACKET_QUEUE_START(NETPACKETQUEUE);
 typedef void EVT_PACKET_QUEUE_ADVANCE(NETPACKETQUEUE);
 typedef void EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED(NETPACKETQUEUE, BOOLEAN);
 typedef void EVT_PACKET_QUEUE_CANCEL(NETPACKETQUEUE);
@@ -364,8 +367,9 @@ typedef struct {
     EVT_PACKET_QUEUE_ADVANCE *EvtAdvance;
     EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED *EvtSetNotificationEnabled;
     EVT_PACKET_QUEUE_CANCEL *EvtCancel;
+    EVT_PACKET_QUEUE_START *EvtStart;
 } NET_PACKET_QUEUE_CONFIG;
-#define NET_PACKET_QUEUE_CONFIG_INIT(c, a, n, x) ((c)->EvtAdvance = (a), (c)->EvtSetNotificationEnabled = (n), (c)->EvtCancel = (x))
+#define NET_PACKET_QUEUE_CONFIG_INIT(c, a, n, x) ((c)->EvtAdvance = (a), (c)->EvtSetNotificationEnabled = (n), (c)->EvtCancel = (x), (c)->EvtStart = NULL)
 NTSTATUS NetTxQueueCreate(NETTXQUEUE_INIT *i, PWDF_OBJECT_ATTRIBUTES a, NET_PACKET_QUEUE_CONFIG *c, NETPACKETQUEUE *q);
 NTSTATUS NetRxQueueCreate(NETRXQUEUE_INIT *i, PWDF_OBJECT_ATTRIBUTES a, NET_PACKET_QUEUE_CONFIG *c, NETPACKETQUEUE *q);
 void NetTxQueueGetExtension(NETPACKETQUEUE q, const NET_EXTENSION_QUERY *y, NET_EXTENSION *e);
@@ -400,6 +404,21 @@ void NetAdapterSetLinkLayerCapabilities(NETADAPTER n, NET_ADAPTER_LINK_LAYER_CAP
 void NetAdapterSetLinkLayerMtuSize(NETADAPTER n, ULONG mtu);
 void NetAdapterSetDataPathCapabilities(NETADAPTER n, NET_ADAPTER_TX_CAPABILITIES *t, NET_ADAPTER_RX_CAPABILITIES *r);
 void NetAdapterSetLinkState(NETADAPTER n, NET_ADAPTER_LINK_STATE *s);
+typedef struct { ULONG flags; SIZE_T count; NET_ADAPTER_LINK_LAYER_ADDRESS list[40]; } *NETRECEIVEFILTER;
+typedef enum {
+    NetPacketFilterFlagDirected = 1, NetPacketFilterFlagMulticast = 2, NetPacketFilterFlagAllMulticast = 4,
+    NetPacketFilterFlagBroadcast = 8, NetPacketFilterFlagPromiscuous = 0x20
+} NET_PACKET_FILTER_FLAGS;
+typedef void EVT_NET_ADAPTER_SET_RECEIVE_FILTER(NETADAPTER, NETRECEIVEFILTER);
+typedef struct {
+    ULONG SupportedPacketFilters; SIZE_T MaximumMulticastAddresses; EVT_NET_ADAPTER_SET_RECEIVE_FILTER *Evt;
+} NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES;
+#define NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(c, e) \
+    ((c)->SupportedPacketFilters = 0, (c)->MaximumMulticastAddresses = 0, (c)->Evt = (e))
+void NetAdapterSetReceiveFilterCapabilities(NETADAPTER n, NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES *c);
+static inline NET_PACKET_FILTER_FLAGS NetReceiveFilterGetPacketFilter(NETRECEIVEFILTER f) { return (NET_PACKET_FILTER_FLAGS)f->flags; }
+static inline SIZE_T NetReceiveFilterGetMulticastAddressCount(NETRECEIVEFILTER f) { return f->count; }
+static inline NET_ADAPTER_LINK_LAYER_ADDRESS const *NetReceiveFilterGetMulticastAddressList(NETRECEIVEFILTER f) { return f->list; }
 NTSTATUS NetAdapterStart(NETADAPTER n);
 
 /* ---- WiFiCx ---- */
@@ -411,7 +430,7 @@ enum { WDI_TASK_SCAN = 4, WDI_TASK_CONNECT = 6, WDI_TASK_DOT11_RESET = 7, WDI_TA
        WDI_INDICATION_DISASSOCIATION = 51, WDI_INDICATION_LINK_STATE_CHANGE = 53, WDI_INDICATION_SCAN_COMPLETE = 60,
        WDI_INDICATION_BSS_ENTRY_LIST = 62, WDI_INDICATION_DOT11_RESET_COMPLETE = 63, WDI_INDICATION_CONNECT_COMPLETE = 64,
        WDI_INDICATION_ASSOCIATION_RESULT = 76, WDI_INDICATION_ROAM_COMPLETE = 101, WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED = 134,
-       WDI_VERSION_1_1_7 = 0x00010107 };
+       WDI_VERSION_1_1_7 = 0x00010107, WDI_VERSION_1_1_10 = 0x0001010a };
 typedef enum { WDI_BAND_ID_2400 = 1, WDI_BAND_ID_5000 = 2, WDI_BAND_ID_6000 = 4 } WDI_BAND_ID;
 typedef enum { WDI_PHY_TYPE_OFDM = 4, WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT,
                WDI_PHY_TYPE_HE = 10 } WDI_PHY_TYPE;
@@ -451,8 +470,13 @@ NTSTATUS WifiDeviceSetPhyCapabilities(WDFDEVICE d, WIFI_PHY_CAPABILITIES *c);
 NTSTATUS WifiDeviceSetStationCapabilities(WDFDEVICE d, WIFI_STATION_CAPABILITIES *c);
 typedef void EVT_WIFI_DEVICE_SEND_COMMAND(WDFDEVICE, WIFIREQUEST);
 typedef NTSTATUS EVT_WIFI_DEVICE_CREATE_ADAPTER(WDFDEVICE, NETADAPTER_INIT *);
-typedef struct { ULONG version; EVT_WIFI_DEVICE_SEND_COMMAND *send; EVT_WIFI_DEVICE_CREATE_ADAPTER *create; } WIFI_DEVICE_CONFIG;
-#define WIFI_DEVICE_CONFIG_INIT(c, v, s, a, w) ((c)->version = (v), (c)->send = (s), (c)->create = (a))
+typedef struct WIFIDIRECT_DEVICE_INIT WIFIDIRECT_DEVICE_INIT;
+typedef NTSTATUS EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE(WDFDEVICE, WIFIDIRECT_DEVICE_INIT *);
+typedef struct {
+    ULONG version; EVT_WIFI_DEVICE_SEND_COMMAND *send; EVT_WIFI_DEVICE_CREATE_ADAPTER *create;
+    EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE *direct;
+} WIFI_DEVICE_CONFIG;
+#define WIFI_DEVICE_CONFIG_INIT(c, v, s, a, w) ((c)->version = (v), (c)->send = (s), (c)->create = (a), (c)->direct = (w))
 NTSTATUS WifiDeviceInitConfig(PWDFDEVICE_INIT i);
 NTSTATUS WifiDeviceInitialize(WDFDEVICE d, WIFI_DEVICE_CONFIG *c);
 ULONG WifiDeviceGetOsWdiVersion(WDFDEVICE d);

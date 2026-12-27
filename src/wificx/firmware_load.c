@@ -558,6 +558,38 @@ Mt7921uQueryCapabilities(
     return status;
 }
 
+/* Send the country's transmit power limits for every band. */
+static NTSTATUS
+Mt7921uSetTxPower(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    for (uint8_t band = 0; band < MT_MAX_BANDS; band++) {
+        for (uint32_t batch = 0; ; batch++) {
+            Mt7921uMcuLock(DevCtx);
+            mt_status_t st = mt7921u_mcu_build_tx_power_cmd(
+                &DevCtx->McuSeq, &DevCtx->NicCap, &DevCtx->RadioProfile, band, batch, MT7921U_MCU_OUT(DevCtx));
+            if (st == MT_ERR_UNSUPPORTED) {
+                WdfWaitLockRelease(DevCtx->McuLock); /* the band is complete */
+                break;
+            }
+            NTSTATUS status = Mt7921uMcuSubmit(
+                DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_RATE_TX_POWER), st, FALSE, NULL, 0, NULL);
+            if (NT_SUCCESS(status)) {
+                /* These commands are large and have no response. Waiting for this one keeps them from piling up. */
+                Mt7921uMcuLock(DevCtx);
+                st = mt7921u_mcu_build_reg_read_cmd(&DevCtx->McuSeq, MT_PSE_BASE, MT7921U_MCU_OUT(DevCtx));
+                status = Mt7921uMcuSubmit(
+                    DevCtx, MT_MCU_CE_QUERY(MT_MCU_CE_CMD_REG_READ), st, TRUE, NULL, 0, NULL);
+            }
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Mt7921uSetMacEnable(
@@ -593,7 +625,8 @@ Mt7921uSetMacEnable(
     ch.channel_band = (uint8_t)band->band_id;
     Mt7921uMcuLock(DevCtx);
     st = mt7921u_mcu_build_channel_switch_cmd(&DevCtx->McuSeq, &ch, true, MT7921U_MCU_OUT(DevCtx));
-    return Mt7921uMcuSubmit(DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_SET_RX_PATH), st, TRUE, NULL, 0, NULL);
+    status = Mt7921uMcuSubmit(DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_SET_RX_PATH), st, TRUE, NULL, 0, NULL);
+    return NT_SUCCESS(status) ? Mt7921uSetTxPower(DevCtx) : status;
 }
 
 /* Create or remove our interface (OMAC 0) with the current MAC address. */
@@ -604,11 +637,82 @@ Mt7921uSetDevInfo(
     BOOLEAN Enable
 )
 {
+    NTSTATUS status = STATUS_SUCCESS;
+
+    /* The BSS belongs to the interface: created after it and removed before it */
+    for (int step = 0; step < 2 && NT_SUCCESS(status); step++) {
+        const BOOLEAN device = (step == 0) == (Enable != FALSE);
+        mt_status_t st;
+
+        Mt7921uMcuLock(DevCtx);
+        if (device) {
+            st = mt7921u_mcu_build_dev_info_cmd(
+                &DevCtx->McuSeq, 0u, 0u, DevCtx->MacAddr, Enable != FALSE, MT7921U_MCU_OUT(DevCtx));
+        } else {
+            st = mt7921u_mcu_build_bss_init_cmd(
+                &DevCtx->McuSeq, MT_MLME_BMC_WCID, Enable != FALSE, MT7921U_MCU_OUT(DevCtx));
+        }
+        status = Mt7921uMcuSubmit(
+            DevCtx, MT_MCU_UNI_CMD(device ? MT_MCU_UNI_CMD_DEV_INFO_UPDATE : MT_MCU_UNI_CMD_BSS_INFO_UPDATE),
+            st, TRUE, NULL, 0, NULL);
+    }
+    return status;
+}
+
+static NTSTATUS
+Mt7921uChipConfig(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_z_ const char *Text
+)
+{
     Mt7921uMcuLock(DevCtx);
-    mt_status_t st = mt7921u_mcu_build_dev_info_cmd(
-        &DevCtx->McuSeq, 0u, 0u, DevCtx->MacAddr, Enable != FALSE, MT7921U_MCU_OUT(DevCtx));
-    return Mt7921uMcuSubmit(
-        DevCtx, MT_MCU_UNI_CMD(MT_MCU_UNI_CMD_DEV_INFO_UPDATE), st, TRUE, NULL, 0, NULL);
+    mt_status_t st = mt7921u_mcu_build_chip_config_cmd(&DevCtx->McuSeq, Text, MT7921U_MCU_OUT(DevCtx));
+    return Mt7921uMcuSubmit(DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_CHIP_CONFIG), st, FALSE, NULL, 0, NULL);
+}
+
+/* Defaults of the MAC that the firmware leaves to the driver. Failures show up in the next command. */
+static VOID
+Mt7921uInitBand(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
+    _In_ uint32_t Band
+)
+{
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_TMAC_CTCR0(Band), MT_TMAC_CTCR0_INS_DDLMT_REFTIME,
+        mt_field_prep(MT_TMAC_CTCR0_INS_DDLMT_REFTIME, 0x3fu) |
+        MT_TMAC_CTCR0_INS_DDLMT_VHT_SMPDU_EN | MT_TMAC_CTCR0_INS_DDLMT_EN);
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_WF_RMAC_MIB_TIME0(Band), 0u, MT_WF_RMAC_MIB_RXTIME_EN);
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_WF_RMAC_MIB_AIRTIME0(Band), 0u, MT_WF_RMAC_MIB_RXTIME_EN);
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_MIB_SCR1(Band), 0u, MT_MIB_TXDUR_EN | MT_MIB_RXDUR_EN);
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_DMA_DCR0(Band), MT_DMA_DCR0_MAX_RX_LEN | MT_DMA_DCR0_RXD_G5_EN,
+        mt_field_prep(MT_DMA_DCR0_MAX_RX_LEN, 1536u));
+    /* Signal strength from our own access point only, and at once */
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_WTBLOFF_TOP_RSCR(Band),
+        MT_WTBLOFF_TOP_RSCR_RCPI_MODE | MT_WTBLOFF_TOP_RSCR_RCPI_PARAM,
+        mt_field_prep(MT_WTBLOFF_TOP_RSCR_RCPI_PARAM, 3u));
+}
+
+/* Interframe spaces and timeouts for the current channel */
+_Use_decl_annotations_
+VOID
+Mt7921uSetTiming(
+    PMT7921U_DEVICE_CONTEXT DevCtx,
+    BOOLEAN Is2Ghz,
+    BOOLEAN ShortSlot
+)
+{
+    const uint32_t disable = MT_ARB_SCR_TX_DISABLE | MT_ARB_SCR_RX_DISABLE;
+
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_ARB_SCR(0), 0u, disable);
+    (void)Mt7921uUsbWriteReg32(DevCtx, MT_TMAC_CDTR(0),
+        mt_field_prep(MT_TIMEOUT_VAL_PLCP, 231u) | mt_field_prep(MT_TIMEOUT_VAL_CCA, 48u));
+    (void)Mt7921uUsbWriteReg32(DevCtx, MT_TMAC_ODTR(0),
+        mt_field_prep(MT_TIMEOUT_VAL_PLCP, 60u) | mt_field_prep(MT_TIMEOUT_VAL_CCA, 28u));
+    (void)Mt7921uUsbWriteReg32(DevCtx, MT_TMAC_ICR0(0),
+        mt_field_prep(MT_IFS_EIFS, 360u) | mt_field_prep(MT_IFS_RIFS, 2u) |
+        mt_field_prep(MT_IFS_SIFS, Is2Ghz ? 10u : 16u) | mt_field_prep(MT_IFS_SLOT, ShortSlot ? 9u : 20u));
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_AGG_ACR0(0), MT_AGG_ACR_CFEND_RATE,
+        (ShortSlot || !Is2Ghz) ? MT_CFEND_RATE_OFDM_24M : MT_CFEND_RATE_CCK_11M);
+    (void)Mt7921uUsbRmwReg32(DevCtx, MT_ARB_SCR(0), disable, 0u);
 }
 
 static NTSTATUS
@@ -616,11 +720,16 @@ Mt7921uMacInit(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
-    /* 1. Calibration data comes from the EFUSE */
-    Mt7921uMcuLock(DevCtx);
-    mt_status_t st = mt7921u_mcu_build_set_eeprom_cmd(&DevCtx->McuSeq, MT7921U_MCU_OUT(DevCtx));
-    NTSTATUS status = Mt7921uMcuSubmit(
-        DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_EFUSE_BUFFER_MODE), st, TRUE, NULL, 0, NULL);
+    mt_status_t st;
+
+    /* 1. Transmit with one antenna above 115 degrees until it is below 105. Calibration data comes from the EFUSE */
+    NTSTATUS status = Mt7921uChipConfig(DevCtx, "DowngradeTxStreamTemp 105 115");
+    if (NT_SUCCESS(status)) {
+        Mt7921uMcuLock(DevCtx);
+        st = mt7921u_mcu_build_set_eeprom_cmd(&DevCtx->McuSeq, MT7921U_MCU_OUT(DevCtx));
+        status = Mt7921uMcuSubmit(
+            DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_EFUSE_BUFFER_MODE), st, TRUE, NULL, 0, NULL);
+    }
 
     /* 2. Maximum receive length, A-MSDU splitting and 802.11 to 802.3 translation in hardware */
     if (NT_SUCCESS(status)) {
@@ -630,6 +739,9 @@ Mt7921uMacInit(
     if (NT_SUCCESS(status)) {
         status = Mt7921uUsbRmwReg32(DevCtx, MT_MDP_DCR0, 0u,
                                     MT_MDP_DCR0_DAMSDU_EN | MT_MDP_DCR0_RX_HDR_TRANS_EN);
+    }
+    for (uint32_t band = 0; band < 2 && NT_SUCCESS(status); band++) {
+        Mt7921uInitBand(DevCtx, band);
     }
 
     /* 3. RTS threshold 2347: RTS/CTS only where the rate control asks for it */
@@ -648,6 +760,11 @@ Mt7921uMacInit(
     }
     if (NT_SUCCESS(status) && !DevCtx->SoftwareRadioOn) {
         status = Mt7921uSetMacEnable(DevCtx, FALSE); /* the user had switched the radio off */
+    }
+
+    /* 5. No deep sleep: the driver does not wake the chip before it uses it */
+    if (NT_SUCCESS(status)) {
+        status = Mt7921uChipConfig(DevCtx, "KeepFullPwr 1");
     }
     return status;
 }
@@ -767,6 +884,8 @@ Mt7921uEvtRecoveryWorkItem(
         NTSTATUS status = Mt7921uHardwareRestart(devCtx);
         if (NT_SUCCESS(status)) {
             devCtx->RecoveryFailures = 0;
+            InterlockedExchange(&devCtx->RxFilterPending, 1); /* the new firmware does not know it */
+            WdfWorkItemEnqueue(devCtx->WorkerItem);
             Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Adapter recovered\n");
         } else {
             devCtx->RecoveryFailures++;

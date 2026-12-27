@@ -81,6 +81,22 @@ static bool link_valid(const mt7921u_link_params_t *link)
     return link != NULL && link->ap != NULL && link->profile != NULL && link->nic != NULL;
 }
 
+mt_status_t mt7921u_mcu_build_bss_init_cmd(
+    mt7921u_mcu_seq_t *seq_gen, uint16_t bmc_wlan_idx, bool enable, MT_MCU_OUT_PARAMS)
+{
+    uint8_t body[36];
+    tlv_buf_t b;
+    bss_begin(&b, body, sizeof(body), 0u);
+
+    uint8_t *t = tlv_add(&b, MT_UNI_BSS_INFO_BASIC, 32u);
+    t[4] = enable ? 1u : 0u;
+    mt_put_le32(t + 8u, MT_CONNECTION_INFRA_STA);
+    t[12] = 1u; /* not connected */
+    mt_put_le16(t + 20u, bmc_wlan_idx);
+    mt_put_le16(t + 26u, bmc_wlan_idx);
+    return send_uni(seq_gen, MT_MCU_UNI_CMD_BSS_INFO_UPDATE, body, b.pos, out_buf, out_cap, out_len, out_seq);
+}
+
 mt_status_t mt7921u_mcu_build_bss_basic_cmd(
     mt7921u_mcu_seq_t *seq_gen, const mt7921u_link_params_t *link, bool connected, MT_MCU_OUT_PARAMS)
 {
@@ -182,7 +198,7 @@ mt_status_t mt7921u_mcu_build_bss_rlm_cmd(
         const int index = ((int)c->primary_ch - ((int)c->center_ch - half[c->bw & 3u])) / 4;
         t[12] = ((index & 1) == 0) ? 1u : 3u;
     }
-    t[13] = (uint8_t)c->band;
+    t[13] = (c->band == MT_BAND_6GHZ) ? 3u : (uint8_t)c->band;
     return send_uni(seq_gen, MT_MCU_UNI_CMD_BSS_INFO_UPDATE, body, b.pos, out_buf, out_cap, out_len, out_seq);
 }
 
@@ -466,7 +482,6 @@ mt_status_t mt7921u_mcu_build_bmc_sta_rec_cmd(
     uint8_t body[128];
     tlv_buf_t b;
     sta_begin(&b, body, sizeof(body), link->bss_idx, link->bmc_wlan_idx, 0x0eu);
-    sta_basic(&b, MT_CONNECTION_INFRA_BC, enable, enable, false, link->aid, link->bssid);
 
     tlv_buf_t n;
     size_t start = wtbl_begin(&b, &n, link->bmc_wlan_idx, MT_WTBL_RESET_AND_SET);

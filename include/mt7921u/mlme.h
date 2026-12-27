@@ -52,6 +52,9 @@
 /* 802.11 IEs used in Association Request */
 #define MT_WLAN_EID_SUPP_RATES            1u
 #define MT_WLAN_EID_EXT_SUPP_RATES        50u
+#define MT_WLAN_EID_PWR_CAPABILITY        33u
+#define MT_WLAN_EID_SUPPORTED_CHANNELS    36u
+#define MT_WLAN_CAPAB_SPECTRUM_MGMT       0x0100u
 
 #define MT_MLME_MAX_EXTRA_IES             512u
 #define MT_CONNECT_MAX_ALGOS              8u
@@ -178,6 +181,7 @@ typedef struct mt7921u_sta_mlme {
     mt_mlme_state_t state;
     uint8_t local_mac[6];
     mt7921u_nic_capab_t nic;
+    const mt7921u_radio_profile_t *radio; /* may be NULL; the caller keeps it alive */
 
     /* Attempt in progress or current association */
     uint8_t bssid[6];
@@ -260,7 +264,8 @@ mt_status_t mt7921u_build_deauth_frame(
 void mt7921u_mlme_init(
     mt7921u_sta_mlme_t *mlme,
     const uint8_t local_mac[6],
-    const mt7921u_nic_capab_t *nic
+    const mt7921u_nic_capab_t *nic,
+    const mt7921u_radio_profile_t *radio
 );
 
 /*

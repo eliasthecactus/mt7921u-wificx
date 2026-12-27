@@ -79,7 +79,7 @@ Mt7921uEvtDevicePrepareHardware(
         }
     }
     if (NT_SUCCESS(status)) {
-        mt7921u_mlme_init(&devCtx->Sta->Mlme, devCtx->MacAddr, &devCtx->NicCap);
+        mt7921u_mlme_init(&devCtx->Sta->Mlme, devCtx->MacAddr, &devCtx->NicCap, &devCtx->RadioProfile);
     } else {
         Mt7921uUsbStopPipes(devCtx); /* no ReleaseHardware call follows a failure before D0 */
         Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot start the adapter: 0x%08X\n", status);
@@ -88,6 +88,12 @@ Mt7921uEvtDevicePrepareHardware(
 
     if (NT_SUCCESS(status)) {
         status = Mt7921uReportWifiCapabilities(devCtx);
+    }
+    if (NT_SUCCESS(status)) {
+        /* The adapter runs. Commands may arrive before the first D0 entry, which has nothing to add. */
+        WdfWaitLockAcquire(devCtx->StateLock, NULL);
+        devCtx->InD0 = TRUE;
+        WdfWaitLockRelease(devCtx->StateLock);
     }
     return status;
 }
@@ -195,6 +201,7 @@ Mt7921uEvtDeviceD0Entry(
         if (!NT_SUCCESS(status)) {
             Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Resume failed (0x%08X), restarting the firmware\n", status);
             status = Mt7921uHardwareRestart(devCtx);
+            InterlockedExchange(&devCtx->RxFilterPending, 1); /* the new firmware does not know it */
         }
     }
     devCtx->InD0 = NT_SUCCESS(status);

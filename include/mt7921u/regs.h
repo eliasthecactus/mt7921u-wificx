@@ -134,6 +134,43 @@
 #define MT_MDP_DCR1                               MT_MDP(0x004u)
 #define MT_MDP_DCR1_MAX_RX_LEN                    MT_GENMASK(15, 3)
 
+/* Per-band MAC registers: airtime limits, statistics and signal reports, frame timing */
+#define MT_WF_BAND(base, band, ofs)               ((base) + ((uint32_t)(band) << 16u) + (ofs))
+#define MT_TMAC_CDTR(band)                        MT_WF_BAND(0x820e4000u, band, 0x090u)
+#define MT_TMAC_ODTR(band)                        MT_WF_BAND(0x820e4000u, band, 0x094u)
+#define MT_TIMEOUT_VAL_PLCP                       MT_GENMASK(15, 0)
+#define MT_TIMEOUT_VAL_CCA                        MT_GENMASK(31, 16)
+#define MT_TMAC_ICR0(band)                        MT_WF_BAND(0x820e4000u, band, 0x0a4u)
+#define MT_IFS_EIFS                               MT_GENMASK(8, 0)
+#define MT_IFS_RIFS                               MT_GENMASK(14, 10)
+#define MT_IFS_SIFS                               MT_GENMASK(22, 16)
+#define MT_IFS_SLOT                               MT_GENMASK(30, 24)
+#define MT_TMAC_CTCR0(band)                       MT_WF_BAND(0x820e4000u, band, 0x0f4u)
+#define MT_TMAC_CTCR0_INS_DDLMT_REFTIME           MT_GENMASK(5, 0)
+#define MT_TMAC_CTCR0_INS_DDLMT_EN                MT_BIT(17)
+#define MT_TMAC_CTCR0_INS_DDLMT_VHT_SMPDU_EN      MT_BIT(18)
+#define MT_WF_RMAC_MIB_AIRTIME0(band)             MT_WF_BAND(0x820e5000u, band, 0x380u)
+#define MT_WF_RMAC_MIB_TIME0(band)                MT_WF_BAND(0x820e5000u, band, 0x3c4u)
+#define MT_WF_RMAC_MIB_RXTIME_EN                  MT_BIT(30)
+#define MT_MIB_SCR1(band)                         MT_WF_BAND(0x820ed000u, band, 0x004u)
+#define MT_MIB_TXDUR_EN                           MT_BIT(8)
+#define MT_MIB_RXDUR_EN                           MT_BIT(9)
+#define MT_DMA_DCR0(band)                         MT_WF_BAND(0x820e7000u, band, 0x000u)
+#define MT_DMA_DCR0_MAX_RX_LEN                    MT_GENMASK(15, 3)
+#define MT_DMA_DCR0_RXD_G5_EN                     MT_BIT(23)
+#define MT_WTBLOFF_TOP_RSCR(band)                 MT_WF_BAND(0x820e9000u, band, 0x008u)
+#define MT_WTBLOFF_TOP_RSCR_RCPI_MODE             MT_GENMASK(31, 30)
+#define MT_WTBLOFF_TOP_RSCR_RCPI_PARAM            MT_GENMASK(25, 24)
+#define MT_AGG_ACR0(band)                         MT_WF_BAND(0x820e2000u, band, 0x084u)
+#define MT_AGG_ACR_CFEND_RATE                     MT_GENMASK(13, 0)
+#define MT_CFEND_RATE_OFDM_24M                    0x49u
+#define MT_CFEND_RATE_CCK_11M                     0x03u
+#define MT_ARB_SCR(band)                          MT_WF_BAND(0x820e3000u, band, 0x080u)
+#define MT_ARB_SCR_TX_DISABLE                     MT_BIT(8)
+#define MT_ARB_SCR_RX_DISABLE                     MT_BIT(9)
+
+#define MT_PSE_BASE                               0x820c8000u
+
 /* RMAC RX Filter Control Register bits (used in MCU_CE_CMD_SET_RX_FILTER) */
 #define MT_WF_RFCR_DROP_FCSFAIL                   MT_BIT(1)
 #define MT_WF_RFCR_DROP_PROBEREQ                  MT_BIT(4)

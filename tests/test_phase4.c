@@ -140,7 +140,7 @@ static void associate_wpa2(bool mfp_required)
     const mt7921u_nic_capab_t nic = test_nic();
     uint8_t f[256];
     fill_params(&g_params, MT_DOT11_AUTH_RSNA_PSK, 2u, mfp_required);
-    mt7921u_mlme_init(&g_mlme, g_sta, &nic);
+    mt7921u_mlme_init(&g_mlme, g_sta, &nic, NULL);
     assert(g_mlme.state == MT_MLME_IDLE);
 
     assert(mt7921u_mlme_start_connect(&g_mlme, &g_params, 0u, NULL, 1000u, &g_evt) == MT_OK);
@@ -164,6 +164,43 @@ static void associate_wpa2(bool mfp_required)
     assert(mt7921u_mlme_handle_rx_mgmt(&g_mlme, f, len, false, 1020u, &g_evt) == MT_OK);
     assert(g_evt.action == MT_MLME_ACT_ASSOC_SUCCEEDED && g_evt.aid == 5u);
     assert(g_mlme.state == MT_MLME_ASSOCIATED);
+}
+
+/* An access point with spectrum management wants to know our transmit power and channels. */
+static void test_spectrum_management(void)
+{
+    const mt7921u_nic_capab_t nic = test_nic();
+    static mt7921u_radio_profile_t radio;
+    uint8_t f[64];
+    const uint8_t auth_ok[6] = { 0u, 0u, 2u, 0u, 0u, 0u };
+
+    assert(mt7921u_build_radio_profile(&nic, (const uint8_t *)"CH", &radio) == MT_OK);
+    for (int with = 0; with < 2; with++) {
+        fill_params(&g_params, MT_DOT11_AUTH_RSNA_PSK, 2u, false);
+        g_params.candidates[0].ap.capability_info |= (with != 0) ? 0x0100u : 0u;
+        mt7921u_mlme_init(&g_mlme, g_sta, &nic, &radio);
+        assert(mt7921u_mlme_start_connect(&g_mlme, &g_params, 0u, NULL, 0u, &g_evt) == MT_OK);
+        const size_t len = build_peer_frame(f, 11u, auth_ok, sizeof(auth_ok));
+        assert(mt7921u_mlme_handle_rx_mgmt(&g_mlme, f, len, false, 10u, &g_evt) == MT_OK);
+
+        const uint8_t *body = g_evt.tx_frame + MT_IEEE80211_MGMT_HDR_LEN;
+        const uint8_t *ies = body + 4u;
+        const size_t ies_len = g_evt.tx_frame_len - MT_IEEE80211_MGMT_HDR_LEN - 4u;
+        uint8_t n = 0u;
+        const uint8_t *power = mt7921u_find_element(ies, ies_len, 33u, 0u, &n);
+        const uint8_t *channels = mt7921u_find_element(ies, ies_len, 36u, 0u, &n);
+        assert(((mt_get_le16(body) & 0x0100u) != 0u) == (with != 0));
+        assert(mt7921u_find_element(ies, ies_len, 255u, 35u, &n) != NULL); /* what follows is intact */
+        if (with == 0) {
+            assert(power == NULL && channels == NULL);
+            continue;
+        }
+        assert(power[0] == 0u && power[1] == 23u && channels[0] == 36u && channels[1] == 1u && channels[2] == 40u);
+        const uint8_t *rates = mt7921u_find_element(ies, ies_len, 1u, 0u, &n);
+        const uint8_t *rsn = mt7921u_find_element(ies, ies_len, 48u, 0u, &n);
+        assert(rates < power && power < channels && channels < rsn);
+        assert(g_mlme.last_assoc_req_body_len == g_evt.tx_frame_len - MT_IEEE80211_MGMT_HDR_LEN);
+    }
 }
 
 static void test_wpa2_connect_and_disconnect(void)
@@ -229,7 +266,7 @@ static void test_timeouts(void)
 {
     const mt7921u_nic_capab_t nic = test_nic();
     fill_params(&g_params, MT_DOT11_AUTH_RSNA_PSK, 2u, false);
-    mt7921u_mlme_init(&g_mlme, g_sta, &nic);
+    mt7921u_mlme_init(&g_mlme, g_sta, &nic, NULL);
     assert(mt7921u_mlme_start_connect(&g_mlme, &g_params, 0u, NULL, 0u, &g_evt) == MT_OK);
     uint32_t frames = 1u;
     bool failed = false;
@@ -247,7 +284,7 @@ static void test_sae(void)
     const mt7921u_nic_capab_t nic = test_nic();
     uint8_t f[256];
     fill_params(&g_params, MT_DOT11_AUTH_WPA3_SAE, 8u, true);
-    mt7921u_mlme_init(&g_mlme, g_sta, &nic);
+    mt7921u_mlme_init(&g_mlme, g_sta, &nic, NULL);
     assert(mt7921u_mlme_start_connect(&g_mlme, &g_params, 0u, NULL, 0u, &g_evt) == MT_OK);
     assert(g_evt.action == MT_MLME_ACT_SAE_PARAMS_NEEDED && g_evt.tx_frame_len == 0u);
     assert(g_evt.sae_indication == MT_WDI_SAE_IND_COMMIT_PARAMS_NEEDED);
@@ -427,6 +464,17 @@ static void test_bss_and_station_commands(void)
     assert(mt7921u_mcu_build_bss_rlm_cmd(&seq, &link, cmd, sizeof(cmd), &len, &s) == MT_OK);
     assert(body[16] == 3u); /* 40 is the upper half of its 40 MHz pair */
     g_mlme.profile.chandef.primary_ch = 36u;
+    assert(body[17] == 1u);
+    g_mlme.profile.chandef.band = MT_BAND_6GHZ;
+    assert(mt7921u_mcu_build_bss_rlm_cmd(&seq, &link, cmd, sizeof(cmd), &len, &s) == MT_OK);
+    assert(body[17] == 3u); /* not 2, which the channel switch uses */
+    g_mlme.profile.chandef.band = MT_BAND_5GHZ;
+
+    /* The BSS of the interface before there is a connection */
+    assert(mt7921u_mcu_build_bss_init_cmd(&seq, MT_MLME_BMC_WCID, true, cmd, sizeof(cmd), &len, &s) == MT_OK);
+    assert(mt_get_le16(body + 6u) == 32u && body[8] == 1u && mt_get_le32(body + 12u) == MT_CONNECTION_INFRA_STA);
+    assert(body[16] == 1u && mt_get_le16(body + 24u) == MT_MLME_BMC_WCID && mt_get_le16(body + 30u) == MT_MLME_BMC_WCID);
+    assert(mt7921u_mcu_build_bss_init_cmd(&seq, MT_MLME_BMC_WCID, false, cmd, sizeof(cmd), &len, &s) == MT_OK && body[8] == 0u);
 
     assert(mt7921u_mcu_build_bss_he_cmd(&seq, &link, cmd, sizeof(cmd), &len, &s) == MT_OK);
     assert(mt_get_le16(body + 4u) == MT_UNI_BSS_INFO_HE_BASIC && body[10] == 4u);
@@ -449,6 +497,7 @@ static void test_bss_and_station_commands(void)
 
     assert(mt7921u_mcu_build_bmc_sta_rec_cmd(&seq, &link, true, cmd, sizeof(cmd), &len, &s) == MT_OK);
     assert(body[5] == 0x0eu && sta_find_tlv(cmd, len, MT_WTBL_GENERIC, true) != NULL);
+    assert(sta_find_tlv(cmd, len, MT_STA_REC_BASIC, false) == NULL && mt_get_le16(body + 2u) == 1u);
     assert(mt7921u_mcu_build_sta_rec_cmd(&seq, &link, false, false, 0u, cmd, sizeof(cmd), &len, &s) == MT_OK);
     t = sta_find_tlv(cmd, len, MT_STA_REC_BASIC, false);
     assert(t != NULL && t[8] == MT_CONN_STATE_DISCONNECT);
@@ -494,6 +543,16 @@ static void test_bss_and_station_commands(void)
     assert(t != NULL && mt_get_le16(t + 2u) == 28u && t[4] == 5u && t[10] == 1u && mt_get_le16(t + 12u) == 64u);
 
     assert(mt7921u_mcu_build_edca_cmd(&seq, 0u, 0u, true, g_mlme.ap.wmm, cmd, sizeof(cmd), &len, &s) == MT_OK);
+
+    /* Commands with the other header */
+    const mt7921u_mcu_txd_t *txd = (const mt7921u_mcu_txd_t *)(cmd + 4u);
+    const uint8_t *ce = cmd + 4u + sizeof(*txd);
+    assert(mt7921u_mcu_build_chip_config_cmd(&seq, "KeepFullPwr 1", cmd, sizeof(cmd), &len, &s) == MT_OK);
+    assert(txd->cid == 0xcau && txd->set_query == MT_MCU_Q_SET && mt_get_le16(txd->len_le) == 32u + 328u);
+    assert(mt_get_le32(ce) == 0u && strcmp((const char *)ce + 8u, "KeepFullPwr 1") == 0);
+    assert(mt7921u_mcu_build_bss_abort_cmd(&seq, 0u, cmd, sizeof(cmd), &len, &s) == MT_OK && txd->cid == 0x17u);
+    assert(mt7921u_mcu_build_reg_read_cmd(&seq, 0x820c8000u, cmd, sizeof(cmd), &len, &s) == MT_OK);
+    assert(txd->cid == 0xc0u && txd->set_query == MT_MCU_Q_QUERY && mt_get_le32(ce) == 0x820c8000u);
 }
 
 static void test_command_responses(void)
@@ -521,6 +580,7 @@ static void test_command_responses(void)
 int main(void)
 {
     test_ap_caps();
+    test_spectrum_management();
     test_wpa2_connect_and_disconnect();
     test_mfp_rejects_spoofed_deauth();
     test_timeouts();

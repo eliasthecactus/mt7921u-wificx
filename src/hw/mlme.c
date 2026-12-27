@@ -115,7 +115,8 @@ static void mlme_reset_bss(mt7921u_sta_mlme_t *mlme)
     mlme->addba_pending = false;
 }
 
-void mt7921u_mlme_init(mt7921u_sta_mlme_t *mlme, const uint8_t local_mac[6], const mt7921u_nic_capab_t *nic)
+void mt7921u_mlme_init(mt7921u_sta_mlme_t *mlme, const uint8_t local_mac[6], const mt7921u_nic_capab_t *nic,
+                       const mt7921u_radio_profile_t *radio)
 {
     if (mlme == NULL) {
         return;
@@ -127,6 +128,7 @@ void mt7921u_mlme_init(mt7921u_sta_mlme_t *mlme, const uint8_t local_mac[6], con
     if (nic != NULL) {
         mlme->nic = *nic;
     }
+    mlme->radio = radio;
 }
 
 static void fill_candidate(mt7921u_connect_candidate_t *cand, const mt7921u_parsed_bss_t *bss)
@@ -429,6 +431,33 @@ mt_status_t mt7921u_mlme_start_connect(
     return send_open_auth(mlme, now_ms, evt);
 }
 
+#define MT_SPECTRUM_MGMT_MAX (4u + 2u + (2u * MT_MAX_CHANNELS_PER_BAND))
+
+/* What an access point with spectrum management asks for: our power range and channels. */
+static size_t put_spectrum_mgmt(const mt7921u_sta_mlme_t *mlme, uint8_t out[MT_SPECTRUM_MGMT_MAX])
+{
+    const mt7921u_chandef_t *cd = &mlme->profile.chandef;
+    size_t pos = 0u;
+
+    out[pos++] = MT_WLAN_EID_PWR_CAPABILITY;
+    out[pos++] = 2u;
+    out[pos++] = 0u;
+    out[pos++] = (uint8_t)(mt7921u_max_tx_power(mlme->radio, cd->band, cd->primary_ch) / 2);
+    for (uint32_t b = 0u; b < mlme->radio->num_bands; b++) {
+        const mt_band_profile_t *bp = &mlme->radio->bands[b];
+        if (bp->band_id != cd->band) {
+            continue;
+        }
+        out[pos++] = MT_WLAN_EID_SUPPORTED_CHANNELS;
+        out[pos++] = (uint8_t)(2u * bp->num_channels);
+        for (uint32_t i = 0u; i < bp->num_channels; i++) {
+            out[pos++] = bp->channels[i].channel_num;
+            out[pos++] = 1u;
+        }
+    }
+    return pos;
+}
+
 static mt_status_t send_assoc_req(mt7921u_sta_mlme_t *mlme, uint64_t now, mt7921u_mlme_event_out_t *evt)
 {
     uint32_t capab = MT_BIT(0); /* ESS */
@@ -438,6 +467,9 @@ static mt_status_t send_assoc_req(mt7921u_sta_mlme_t *mlme, uint64_t now, mt7921
     }
     if (mlme->profile.akm != 0u) {
         capab |= MT_BIT(4);
+    }
+    if (mlme->radio != NULL) {
+        capab |= mlme->ap.capability_info & MT_WLAN_CAPAB_SPECTRUM_MGMT;
     }
 
     uint8_t *f = evt->tx_frame;
@@ -463,6 +495,21 @@ static mt_status_t send_assoc_req(mt7921u_sta_mlme_t *mlme, uint64_t now, mt7921
         return st;
     }
     evt->tx_frame_len = pos + ies_len;
+    if ((capab & MT_WLAN_CAPAB_SPECTRUM_MGMT) != 0u) {
+        /* The standard places these two behind the rates. */
+        uint8_t extra[MT_SPECTRUM_MGMT_MAX];
+        const size_t extra_len = put_spectrum_mgmt(mlme, extra);
+        while (pos + 2u <= evt->tx_frame_len && (f[pos] == MT_WLAN_EID_SUPP_RATES || f[pos] == MT_WLAN_EID_EXT_SUPP_RATES)) {
+            pos += 2u + (size_t)f[pos + 1u];
+        }
+        if (pos > evt->tx_frame_len || extra_len > sizeof(evt->tx_frame) - evt->tx_frame_len) {
+            evt->tx_frame_len = 0u;
+            return MT_ERR_BUFFER_TOO_SMALL;
+        }
+        memmove(f + pos + extra_len, f + pos, evt->tx_frame_len - pos);
+        memcpy(f + pos, extra, extra_len);
+        evt->tx_frame_len += extra_len;
+    }
 
     mlme->last_assoc_req_body_len = (uint16_t)(evt->tx_frame_len - MT_IEEE80211_MGMT_HDR_LEN);
     memcpy(mlme->last_assoc_req_body, f + MT_IEEE80211_MGMT_HDR_LEN, mlme->last_assoc_req_body_len);

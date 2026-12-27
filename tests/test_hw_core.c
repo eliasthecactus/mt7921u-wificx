@@ -290,6 +290,10 @@ static void test_mcu_framing_and_nic_capab(void)
     assert(cap.has_ht && cap.has_vht && cap.has_he);
     assert(cap.tx_ldpc && cap.rx_ldpc && cap.tx_stbc && cap.rx_stbc);
     assert(cap.chip_cap == 0x33ull);
+
+    /* A record that ends early costs only itself. */
+    assert(mt7921u_mcu_parse_nic_capab(cap_tlv, p - 3u, &cap) == MT_OK);
+    assert(cap.has_mac_addr && cap.has_he && cap.chip_cap == 0u);
 }
 
 static void test_txd_and_rxd_descriptors(void)

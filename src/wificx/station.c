@@ -239,7 +239,10 @@ Mt7921uLinkPrepare(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx
 )
 {
-    const mt7921u_chandef_t *cd = &DevCtx->Sta->Mlme.profile.chandef;
+    const mt7921u_sta_mlme_t *mlme = &DevCtx->Sta->Mlme;
+    const mt7921u_chandef_t *cd = &mlme->profile.chandef;
+    const mt_channel_def_t *channel = mt7921u_find_channel(&DevCtx->RadioProfile, cd->band, cd->primary_ch);
+    const BOOLEAN is2Ghz = cd->band == MT_BAND_2GHZ;
     mt7921u_chan_switch_params_t ch;
     mt7921u_link_params_t link;
 
@@ -249,7 +252,9 @@ Mt7921uLinkPrepare(
     ch.bw = cd->bw;
     ch.tx_streams = (DevCtx->NicCap.nss == 1u) ? 1u : 2u;
     ch.rx_streams = ch.tx_streams;
-    ch.switch_reason = MT_CH_SWITCH_NORMAL;
+    /* Channels where only an access point may start to transmit */
+    ch.switch_reason = (channel == NULL || channel->dfs_required || channel->passive_only)
+        ? MT_CH_SWITCH_DFS : MT_CH_SWITCH_NORMAL;
     ch.channel_band = (uint8_t)cd->band;
 
     Mt7921uMcuLock(DevCtx);
@@ -257,18 +262,19 @@ Mt7921uLinkPrepare(
     NTSTATUS status = Mt7921uMcuSubmit(
         DevCtx, MT_MCU_EXT_CMD(MT_MCU_EXT_CMD_CHANNEL_SWITCH), st, TRUE, NULL, 0, NULL);
 
-    Mt7921uFillLinkParams(DevCtx, &link);
     if (NT_SUCCESS(status)) {
-        status = Mt7921uSetBssBasic(DevCtx, &link, FALSE);
-    }
-    if (NT_SUCCESS(status)) {
+        Mt7921uSetTiming(DevCtx, is2Ghz, !is2Ghz || (mlme->ap.capability_info & MT_BIT(10)) != 0u);
+        Mt7921uFillLinkParams(DevCtx, &link);
         DevCtx->Sta->StaRecActive = TRUE; /* also after a failure: deleting it again does no harm */
         status = Mt7921uSetStaRecord(DevCtx, &link, TRUE, TRUE, MT_STA_STATE_NONE);
     }
     return status;
 }
 
-/* The AP accepted us: complete the records. */
+/*
+ * The AP accepted us: complete the records. A command that the firmware refuses is recorded and
+ * costs at most a feature, so it does not end the connection.
+ */
 static NTSTATUS
 Mt7921uLinkActivate(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx
@@ -279,42 +285,32 @@ Mt7921uLinkActivate(
     mt_status_t st;
 
     Mt7921uFillLinkParams(DevCtx, &link);
-    NTSTATUS status = Mt7921uSetBmcRecord(DevCtx, &link, TRUE);
-    if (NT_SUCCESS(status)) {
-        Mt7921uMcuLock(DevCtx);
-        st = mt7921u_mcu_build_bss_bcnft_cmd(&DevCtx->McuSeq, &link, MT7921U_MCU_OUT(DevCtx));
-        status = Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_BSS, st, TRUE, NULL, 0, NULL);
-    }
-    if (NT_SUCCESS(status)) {
-        status = Mt7921uSetBeaconFilter(DevCtx, TRUE);
-    }
-    if (NT_SUCCESS(status)) {
-        status = Mt7921uSetBssBasic(DevCtx, &link, TRUE);
-    }
-    if (NT_SUCCESS(status) && mlme->profile.use_he) {
+    (void)Mt7921uSetBssBasic(DevCtx, &link, TRUE);
+    if (mlme->profile.use_he) {
         Mt7921uMcuLock(DevCtx);
         st = mt7921u_mcu_build_bss_he_cmd(&DevCtx->McuSeq, &link, MT7921U_MCU_OUT(DevCtx));
-        status = Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_BSS, st, TRUE, NULL, 0, NULL);
+        (void)Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_BSS, st, TRUE, NULL, 0, NULL);
     }
-    if (NT_SUCCESS(status)) {
-        Mt7921uMcuLock(DevCtx);
-        st = mt7921u_mcu_build_bss_rlm_cmd(&DevCtx->McuSeq, &link, MT7921U_MCU_OUT(DevCtx));
-        status = Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_BSS, st, TRUE, NULL, 0, NULL);
-    }
-    if (NT_SUCCESS(status)) {
-        status = Mt7921uSetStaRecord(DevCtx, &link, TRUE, FALSE, MT_STA_STATE_ASSOC);
-    }
-    if (NT_SUCCESS(status)) {
-        Mt7921uMcuLock(DevCtx);
-        st = mt7921u_mcu_build_edca_cmd(&DevCtx->McuSeq, 0, 0, mlme->profile.use_wmm, mlme->ap.wmm,
-                                        MT7921U_MCU_OUT(DevCtx));
-        status = Mt7921uMcuSubmit(
-            DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_EDCA_PARMS), st, FALSE, NULL, 0, NULL);
-    }
-    return status;
+    Mt7921uMcuLock(DevCtx);
+    st = mt7921u_mcu_build_bss_rlm_cmd(&DevCtx->McuSeq, &link, MT7921U_MCU_OUT(DevCtx));
+    (void)Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_BSS, st, TRUE, NULL, 0, NULL);
+    (void)Mt7921uSetStaRecord(DevCtx, &link, TRUE, FALSE, MT_STA_STATE_ASSOC);
+
+    Mt7921uMcuLock(DevCtx);
+    st = mt7921u_mcu_build_edca_cmd(&DevCtx->McuSeq, 0, 0, mlme->profile.use_wmm, mlme->ap.wmm,
+                                    MT7921U_MCU_OUT(DevCtx));
+    (void)Mt7921uMcuSubmit(DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_EDCA_PARMS), st, FALSE, NULL, 0, NULL);
+
+    (void)Mt7921uSetBmcRecord(DevCtx, &link, TRUE);
+    Mt7921uMcuLock(DevCtx);
+    st = mt7921u_mcu_build_bss_bcnft_cmd(&DevCtx->McuSeq, &link, MT7921U_MCU_OUT(DevCtx));
+    (void)Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_BSS, st, TRUE, NULL, 0, NULL);
+    (void)Mt7921uSetBeaconFilter(DevCtx, TRUE);
+
+    return (DevCtx->BusHung == MT7921U_BUS_OK) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-/* Remove everything the firmware knows about Mlme.bssid. Deleting the records also drops the keys. */
+/* Remove everything the firmware knows about Mlme.bssid. Resetting the records also drops the keys. */
 static VOID
 Mt7921uLinkTeardown(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx
@@ -330,8 +326,12 @@ Mt7921uLinkTeardown(
 
     Mt7921uFillLinkParams(DevCtx, &link);
     (void)Mt7921uSetStaRecord(DevCtx, &link, FALSE, FALSE, MT_STA_STATE_NONE);
-    (void)Mt7921uSetBmcRecord(DevCtx, &link, FALSE);
     (void)Mt7921uSetBssBasic(DevCtx, &link, FALSE);
+    (void)Mt7921uSetBmcRecord(DevCtx, &link, TRUE); /* always there, but now without a key */
+
+    Mt7921uMcuLock(DevCtx);
+    mt_status_t st = mt7921u_mcu_build_bss_abort_cmd(&DevCtx->McuSeq, 0, MT7921U_MCU_OUT(DevCtx));
+    (void)Mt7921uMcuSubmit(DevCtx, MT_MCU_CE_CMD(MT_MCU_CE_CMD_SET_BSS_ABORT), st, FALSE, NULL, 0, NULL);
     (void)Mt7921uSetBeaconFilter(DevCtx, FALSE);
 }
 
@@ -351,7 +351,8 @@ Mt7921uSendMgmtFrame(
     RtlZeroMemory(&opts, sizeof(opts));
     opts.wlan_idx = MT_MLME_PEER_WCID;
     opts.protect = Protect != FALSE;
-    opts.is_2ghz = sta->Mlme.profile.chandef.band == MT_BAND_2GHZ;
+    opts.rate = mt7921u_lowest_basic_rate(
+        sta->Mlme.ap.rates, sta->Mlme.ap.num_rates, sta->Mlme.profile.chandef.band == MT_BAND_2GHZ);
     opts.num_antennas = (DevCtx->NicCap.nss == 1u) ? 1u : 2u;
     if (mt7921u_build_usb_mgmt_tx(Frame, Len, &opts, sta->MgmtTxBuf, sizeof(sta->MgmtTxBuf), &usbLen, &ep) != MT_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -362,6 +363,15 @@ Mt7921uSendMgmtFrame(
 /* ------------------------------------------------------------------ */
 /* Reports to the OS                                                   */
 /* ------------------------------------------------------------------ */
+
+/* Both sides use the older of their two versions of the message format. */
+static uint32_t
+Mt7921uWdiVersion(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    return min(MT7921U_WDI_VERSION, WifiDeviceGetOsWdiVersion(DevCtx->WdfDevice));
+}
 
 static uint32_t
 Mt7921uPhyOfProfile(
@@ -468,7 +478,7 @@ Mt7921uIndicateAssocResult(
     PMT7921U_STATION sta = DevCtx->Sta;
     const mt7921u_sta_mlme_t *mlme = &sta->Mlme;
     const mt7921u_mlme_event_out_t *evt = &sta->Event;
-    const uint32_t peerVersion = WifiDeviceGetOsWdiVersion(DevCtx->WdfDevice);
+    const uint32_t peerVersion = Mt7921uWdiVersion(DevCtx);
     mt_wdi_assoc_result_t res;
     size_t len = 0;
     KIRQL oldIrql;
@@ -542,7 +552,7 @@ Mt7921uIndicateLinkState(
 
     Mt7921uFillLinkState(DevCtx, &link);
     mt_status_t st = mt_wdi_build_link_state_indication(
-        DevCtx->StationPortId, WifiDeviceGetOsWdiVersion(DevCtx->WdfDevice), &link,
+        DevCtx->StationPortId, Mt7921uWdiVersion(DevCtx), &link,
         sta->IndBuf, sizeof(sta->IndBuf), &len);
     Mt7921uIndicate(DevCtx, MT_WDI_IND_LINK_STATE_CHANGE, st, len);
 }
@@ -756,7 +766,7 @@ Mt7921uSetMacAddress(
     (void)Mt7921uSetDevInfo(DevCtx, FALSE);
     RtlCopyMemory(DevCtx->MacAddr, Mac, 6);
     status = Mt7921uSetDevInfo(DevCtx, TRUE);
-    mt7921u_mlme_init(&DevCtx->Sta->Mlme, DevCtx->MacAddr, &DevCtx->NicCap);
+    mt7921u_mlme_init(&DevCtx->Sta->Mlme, DevCtx->MacAddr, &DevCtx->NicCap, &DevCtx->RadioProfile);
 
     if (DevCtx->StationAdapter != NULL) {
         NET_ADAPTER_LINK_LAYER_ADDRESS addr;
@@ -1043,11 +1053,18 @@ Mt7921uInstallKey(
         haveGtk = TRUE;
     }
 
-    Mt7921uMcuLock(DevCtx);
-    mt_status_t st = mt7921u_mcu_build_key_cmd(
-        &DevCtx->McuSeq, 0, pairwise ? MT_MLME_PEER_WCID : MT_MLME_BMC_WCID, Key, haveGtk ? &gtk : NULL,
-        MT7921U_MCU_OUT(DevCtx));
-    NTSTATUS status = Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_STA, st, TRUE, NULL, 0, NULL);
+    /*
+     * While associated, a key stays in the chip until the next one replaces it or the records go
+     * away. Deleting it could let frames leave without encryption.
+     */
+    NTSTATUS status = STATUS_SUCCESS;
+    if (Key->is_install) {
+        Mt7921uMcuLock(DevCtx);
+        mt_status_t st = mt7921u_mcu_build_key_cmd(
+            &DevCtx->McuSeq, 0, pairwise ? MT_MLME_PEER_WCID : MT_MLME_BMC_WCID, Key, haveGtk ? &gtk : NULL,
+            MT7921U_MCU_OUT(DevCtx));
+        status = Mt7921uMcuSubmit(DevCtx, MT7921U_CMD_STA, st, TRUE, NULL, 0, NULL);
+    }
     if (haveGtk) {
         RtlSecureZeroMemory(&gtk, sizeof(gtk));
     }
