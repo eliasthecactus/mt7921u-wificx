@@ -60,6 +60,13 @@ function Remove-PersonalData {
     }
 }
 
+# An empty result is a result too, so every file exists
+function Save-Report([string]$Name) {
+    $lines = @($input | Remove-PersonalData)
+    if (-not $lines) { $lines = '(nothing recorded)' }
+    $lines | Set-Content (Join-Path $work "$Name.txt") -Encoding UTF8
+}
+
 function Get-SystemFacts {
     $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $control = 'HKLM:\SYSTEM\CurrentControlSet\Control'
@@ -133,12 +140,12 @@ try {
     Stop-DriverTrace
 }
 
-Read-DriverTrace $etl | Remove-PersonalData | Set-Content "$work\driver.txt" -Encoding UTF8
-Get-SystemFacts | Remove-PersonalData | Set-Content "$work\system.txt" -Encoding UTF8
-Get-UsbFacts | Remove-PersonalData | Set-Content "$work\usb.txt" -Encoding UTF8
-$networks | Remove-PersonalData | Set-Content "$work\networks.txt" -Encoding UTF8
+Read-DriverTrace $etl | Save-Report driver
+Get-SystemFacts | Save-Report system
+Get-UsbFacts | Save-Report usb
+$networks | Save-Report networks
 Get-NetAdapter -IncludeHidden:$false | Format-Table Name, InterfaceDescription, Status, LinkSpeed, DriverVersion -AutoSize |
-    Out-String -Width 200 | Remove-PersonalData | Set-Content "$work\adapters.txt" -Encoding UTF8
+    Out-String -Width 200 | Save-Report adapters
 
 # Windows' own view: installation log, events, crash dumps. Wi-Fi events only as numbers, their text names networks.
 $setup = Get-Content C:\Windows\INF\setupapi.dev.log -ErrorAction SilentlyContinue
@@ -148,7 +155,7 @@ $kept = foreach ($line in $setup) {
     $section.Add($line)
     if ($line -like '<<<  `[Exit status*' -and ($section -match 'mt7921u')) { $section.ToArray() }
 }
-$kept | Select-Object -Last 1500 | Remove-PersonalData | Set-Content "$work\setupapi.txt" -Encoding UTF8
+$kept | Select-Object -Last 1500 | Save-Report setupapi
 $filters = @(
     @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP', 'Microsoft-Windows-WER-SystemErrorReporting', 'BugCheck' },
     @{ LogName = 'Microsoft-Windows-WLAN-AutoConfig/Operational' }
@@ -160,10 +167,10 @@ $events = foreach ($f in $filters) {
         '{0:dd.MM.yyyy HH:mm:ss}  {1}  {2}  {3}' -f $_.TimeCreated, $_.ProviderName, $_.Id, $text
     }
 }
-$events | Remove-PersonalData | Set-Content "$work\events.txt" -Encoding UTF8
+$events | Save-Report events
 Get-ChildItem C:\Windows\Minidump, C:\Windows\MEMORY.DMP -ErrorAction SilentlyContinue |
     ForEach-Object { '{0:dd.MM.yyyy HH:mm}  {1}  {2} bytes' -f $_.LastWriteTime, $_.FullName, $_.Length } |
-    Set-Content "$work\crash-dumps.txt" -Encoding UTF8
+    Save-Report crash-dumps
 
 Remove-Item $etl
 $zip = Join-Path $OutDir "$(Split-Path $work -Leaf).zip"

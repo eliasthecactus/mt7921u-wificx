@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       configuration:
-        description: Debug has trace messages, Release has none
+        description: Debug also prints its messages to a kernel debugger
         type: choice
         options: [Debug, Release]
         default: Debug
@@ -48,7 +48,7 @@ jobs:
           ls -l "$OUT" "$OUT/mt7921u"
           mkdir package
           cp "$OUT"/mt7921u/* "$OUT/mt7921u.cer" firmware/LICENCE.mediatek package/
-          cp "$OUT/mt7921u.pdb" package/
+          cp "$OUT/mt7921u.pdb" LICENSE THIRD_PARTY_NOTICES.md tools/*.ps1 package/
           for f in mt7921u.sys mt7921u.inf mt7921u.cat mt7921u.cer $(awk '/WIFI/ { print $2 }' firmware/SHA256SUMS); do
             test -s "package/$f" || { echo "::error::$f is missing"; exit 1; }
           done
