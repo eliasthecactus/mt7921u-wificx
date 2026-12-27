@@ -4,7 +4,8 @@
 
   A simulated device has the hardware ID of an adapter but no USB behind it. Windows therefore loads the
   driver, registers it with NetAdapterCx and WiFiCx and starts it; the first USB access then has to fail
-  cleanly. Unloading under Driver Verifier would find memory that the driver did not free.
+  cleanly. Driver Verifier is not used: its checks need a restart, which a GitHub runner cannot do. Run
+  "install.ps1 -Verifier" on a test PC for that.
 #>
 param([Parameter(Mandatory)][string]$Package)
 $ErrorActionPreference = 'Stop'
@@ -20,10 +21,6 @@ Assert ($LASTEXITCODE -eq 0) 'install.ps1'
 $store = @(Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Directory -Filter 'mt7921u.inf_*')
 $names = @((Get-ChildItem $store.FullName).Name)
 Assert (@($names -like 'WIFI_*.bin').Count -eq 4 -and $names -contains 'mt7921u.sys') 'driver and firmware are in the driver store'
-
-# Special pool, forced IRQL checks, pool tracking, I/O, deadlock, security and miscellaneous checks
-verifier /volatile /flags 0x93B /adddriver mt7921u.sys
-"verifier: $LASTEXITCODE"
 
 Add-Type @'
 using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
