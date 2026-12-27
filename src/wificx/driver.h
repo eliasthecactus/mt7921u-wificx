@@ -65,8 +65,6 @@
 #define MT7921U_BUS_HUNG              1   /* recovery requested; firmware commands fail at once */
 #define MT7921U_BUS_RESTARTING        2
 
-#define MT7921uTrace(Level, ...) \
-    KdPrintEx((DPFLTR_IHVNETWORK_ID, (Level), "mt7921u: " __VA_ARGS__))
 
 /* A received management frame on its way from the USB completion to the worker */
 typedef struct _MT7921U_MGMT_FRAME {
@@ -240,6 +238,7 @@ Mt7921uStatAdd(_Inout_ uint64_t *Counter, _In_ uint64_t Value)
 /* driver.c */
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD Mt7921uEvtDriverDeviceAdd;
+EVT_WDF_DRIVER_UNLOAD Mt7921uEvtDriverUnload;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP Mt7921uEvtDeviceContextCleanup;
 
 /* device.c */
@@ -248,6 +247,11 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE Mt7921uEvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY Mt7921uEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT Mt7921uEvtDeviceD0Exit;
 NTSTATUS Mt7921uReportWifiCapabilities(_In_ PMT7921U_DEVICE_CONTEXT DevCtx);
+
+/* trace.c. Levels are DPFLTR_xxx_LEVEL: errors, warnings, info for each step, trace for each command. */
+_IRQL_requires_(PASSIVE_LEVEL) VOID Mt7921uTraceStart(VOID);
+_IRQL_requires_(PASSIVE_LEVEL) VOID Mt7921uTraceStop(VOID);
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID Mt7921uTrace(_In_ ULONG Level, _In_z_ _Printf_format_string_ PCSTR Format, ...);
 
 /* usb_transport.c */
 NTSTATUS Mt7921uUsbInit(_In_ PMT7921U_DEVICE_CONTEXT DevCtx);

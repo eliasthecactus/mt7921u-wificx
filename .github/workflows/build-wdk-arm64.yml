@@ -38,3 +38,11 @@ jobs:
       - name: Build mt7921u.sys
         # Firmware is not in this repository, so this compiles and links but makes no installable package.
         run: msbuild vs\mt7921u.vcxproj /p:Configuration=Release /p:Platform=${{ matrix.platform }} /p:SignMode=Off /m
+
+  tools:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the scripts with the PowerShell that Windows 11 has
+        shell: powershell
+        run: .\tests\test_tools.ps1

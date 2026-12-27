@@ -9,6 +9,7 @@
 #ifndef WDK_SHIM_H
 #define WDK_SHIM_H
 
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +20,10 @@
 /* ---- SAL and calling conventions ---- */
 #define _In_
 #define _In_opt_
+#define _In_z_
+#define _Printf_format_string_
+#define _IRQL_requires_(x)
+#define _IRQL_requires_max_(x)
 #define _Out_
 #define _Out_opt_
 #define _Inout_
@@ -78,6 +83,7 @@ typedef const UNICODE_STRING *PCUNICODE_STRING;
 #define STATUS_NOT_SUPPORTED              NTS(0xC00000BBu)
 #define STATUS_CANCELLED                  NTS(0xC0000120u)
 #define STATUS_DEVICE_CONFIGURATION_ERROR NTS(0xC0000182u)
+#define STATUS_INVALID_DEVICE_REQUEST     NTS(0xC0000010u)
 #define STATUS_INVALID_DEVICE_STATE       NTS(0xC0000184u)
 #define STATUS_IO_DEVICE_ERROR            NTS(0xC0000185u)
 #define STATUS_DEVICE_PROTOCOL_ERROR      NTS(0xC0000186u)
@@ -88,9 +94,16 @@ typedef const UNICODE_STRING *PCUNICODE_STRING;
 #define DPFLTR_IHVNETWORK_ID 0
 #define DPFLTR_ERROR_LEVEL 0
 #define DPFLTR_WARNING_LEVEL 1
+#define DPFLTR_TRACE_LEVEL 2
 #define DPFLTR_INFO_LEVEL 3
-void sim_trace(int component, int level, const char *format, ...);
-#define KdPrintEx(x) sim_trace x
+typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } GUID;
+typedef uint64_t REGHANDLE;
+NTSTATUS EtwRegister(const GUID *provider, PVOID callback, PVOID context, REGHANDLE *h);
+NTSTATUS EtwUnregister(REGHANDLE h);
+BOOLEAN EtwProviderEnabled(REGHANDLE h, UCHAR level, uint64_t keyword);
+NTSTATUS EtwWriteString(REGHANDLE h, UCHAR level, uint64_t keyword, const GUID *activity, const WCHAR *text);
+NTSTATUS RtlStringCbVPrintfA(char *d, size_t n, const char *fmt, va_list ap);
+#define DBG 0
 
 /* ---- Kernel ---- */
 typedef struct { int held; } KSPIN_LOCK;
@@ -205,7 +218,12 @@ typedef struct {
     EVT_WDF_DEVICE_D0_EXIT *EvtDeviceD0Exit;
 } WDF_PNPPOWER_EVENT_CALLBACKS;
 #define WDF_PNPPOWER_EVENT_CALLBACKS_INIT(c) memset((c), 0, sizeof(*(c)))
-typedef struct { EVT_WDF_DRIVER_DEVICE_ADD *EvtDriverDeviceAdd; ULONG DriverPoolTag; } WDF_DRIVER_CONFIG;
+typedef void EVT_WDF_DRIVER_UNLOAD(WDFDRIVER);
+typedef struct {
+    EVT_WDF_DRIVER_DEVICE_ADD *EvtDriverDeviceAdd;
+    EVT_WDF_DRIVER_UNLOAD *EvtDriverUnload;
+    ULONG DriverPoolTag;
+} WDF_DRIVER_CONFIG;
 #define WDF_DRIVER_CONFIG_INIT(c, f) (memset((c), 0, sizeof(*(c))), (c)->EvtDriverDeviceAdd = (f))
 NTSTATUS WdfDriverCreate(PDRIVER_OBJECT d, PCUNICODE_STRING p, PWDF_OBJECT_ATTRIBUTES a, WDF_DRIVER_CONFIG *c, WDFDRIVER *o);
 void WdfDeviceInitSetPnpPowerEventCallbacks(PWDFDEVICE_INIT i, WDF_PNPPOWER_EVENT_CALLBACKS *c);
@@ -242,9 +260,11 @@ typedef struct { USHORT idVendor, idProduct; } USB_DEVICE_DESCRIPTOR;
 #define USBD_CLIENT_CONTRACT_VERSION_602 0x602u
 typedef struct { ULONG v; } WDF_USB_DEVICE_CREATE_CONFIG;
 #define WDF_USB_DEVICE_CREATE_CONFIG_INIT(c, x) ((c)->v = (x))
-typedef struct { struct { struct { WDFUSBINTERFACE ConfiguredUsbInterface; } SingleInterface; } Types; } WDF_USB_DEVICE_SELECT_CONFIG_PARAMS;
-#define WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_SINGLE_INTERFACE(p) memset((p), 0, sizeof(*(p)))
-enum { WdfUsbPipeTypeBulk = 3 };
+typedef struct { BYTE bInterfaceNumber, bInterfaceClass, bInterfaceSubClass, bInterfaceProtocol; } USB_INTERFACE_DESCRIPTOR;
+typedef struct { BOOLEAN Multiple; } WDF_USB_DEVICE_SELECT_CONFIG_PARAMS;
+#define WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_SINGLE_INTERFACE(p) ((p)->Multiple = FALSE)
+#define WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_MULTIPLE_INTERFACES(p, n, pairs) ((void)(n), (void)(pairs), (p)->Multiple = TRUE)
+enum { WdfUsbPipeTypeBulk = 3, WdfUsbPipeTypeInterrupt = 4 };
 typedef struct { int PipeType; } WDF_USB_PIPE_INFORMATION;
 #define WDF_USB_PIPE_INFORMATION_INIT(p) memset((p), 0, sizeof(*(p)))
 typedef void EVT_WDF_USB_READER_COMPLETION_ROUTINE(WDFUSBPIPE, WDFMEMORY, size_t, WDFCONTEXT);
@@ -276,6 +296,9 @@ NTSTATUS WdfUsbTargetDeviceCreateWithParameters(WDFDEVICE d, WDF_USB_DEVICE_CREA
                                                 WDFUSBDEVICE *u);
 void WdfUsbTargetDeviceGetDeviceDescriptor(WDFUSBDEVICE u, USB_DEVICE_DESCRIPTOR *d);
 NTSTATUS WdfUsbTargetDeviceSelectConfig(WDFUSBDEVICE u, PWDF_OBJECT_ATTRIBUTES a, WDF_USB_DEVICE_SELECT_CONFIG_PARAMS *p);
+BYTE WdfUsbTargetDeviceGetNumInterfaces(WDFUSBDEVICE u);
+WDFUSBINTERFACE WdfUsbTargetDeviceGetInterface(WDFUSBDEVICE u, BYTE index);
+void WdfUsbInterfaceGetDescriptor(WDFUSBINTERFACE i, BYTE setting, USB_INTERFACE_DESCRIPTOR *d);
 BYTE WdfUsbInterfaceGetNumConfiguredPipes(WDFUSBINTERFACE i);
 WDFUSBPIPE WdfUsbInterfaceGetConfiguredPipe(WDFUSBINTERFACE i, BYTE n, WDF_USB_PIPE_INFORMATION *p);
 void WdfUsbTargetPipeSetNoMaximumPacketSizeCheck(WDFUSBPIPE p);

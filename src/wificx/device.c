@@ -74,7 +74,7 @@ Mt7921uEvtDevicePrepareHardware(
         status = Mt7921uHardwareBringUp(devCtx);
         for (int retry = 0; retry < 2 && !NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND &&
                             status != STATUS_OBJECT_PATH_NOT_FOUND; retry++) {
-            MT7921uTrace(DPFLTR_WARNING_LEVEL, "Bring-up failed (0x%08X), retrying\n", status);
+            Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Bring-up failed (0x%08X), retrying\n", status);
             status = Mt7921uHardwareRestart(devCtx);
         }
     }
@@ -82,7 +82,7 @@ Mt7921uEvtDevicePrepareHardware(
         mt7921u_mlme_init(&devCtx->Sta->Mlme, devCtx->MacAddr, &devCtx->NicCap);
     } else {
         Mt7921uUsbStopPipes(devCtx); /* no ReleaseHardware call follows a failure before D0 */
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot start the adapter: 0x%08X\n", status);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot start the adapter: 0x%08X\n", status);
     }
     WdfWaitLockRelease(devCtx->StateLock);
 
@@ -193,7 +193,7 @@ Mt7921uEvtDeviceD0Entry(
     if (PreviousState != WdfPowerDeviceD3Final || !devCtx->FwLoaded) {
         status = devCtx->FwLoaded ? Mt7921uResume(devCtx) : STATUS_DEVICE_NOT_READY;
         if (!NT_SUCCESS(status)) {
-            MT7921uTrace(DPFLTR_WARNING_LEVEL, "Resume failed (0x%08X), restarting the firmware\n", status);
+            Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Resume failed (0x%08X), restarting the firmware\n", status);
             status = Mt7921uHardwareRestart(devCtx);
         }
     }

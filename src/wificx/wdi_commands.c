@@ -55,14 +55,14 @@ Mt7921uIndicate(
     PVOID buffer;
 
     if (BuildStatus != MT_OK || Len == 0) {
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot build indication %u: %d\n", MessageId, (int)BuildStatus);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot build indication %u: %d\n", MessageId, (int)BuildStatus);
         return;
     }
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = DevCtx->WdfDevice;
     NTSTATUS status = WdfMemoryCreate(&attrs, NonPagedPoolNx, MT7921U_POOL_TAG, Len, &memory, &buffer);
     if (!NT_SUCCESS(status)) {
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "No memory for indication %u\n", MessageId);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "No memory for indication %u\n", MessageId);
         return;
     }
     RtlCopyMemory(buffer, DevCtx->Sta->IndBuf, Len);
@@ -618,7 +618,7 @@ Mt7921uProcessCommand(
     case MT_WDI_MSG_SET_AUTO_POWER_SAVE:   /* not advertised */
     case MT_WDI_MSG_SET_END_DWELL_TIME:    /* the firmware runs the scan on its own */
     default:
-        MT7921uTrace(DPFLTR_INFO_LEVEL, "Unsupported WDI command %u\n", messageId);
+        Mt7921uTrace(DPFLTR_INFO_LEVEL, "Unsupported WDI command %u\n", messageId);
         status = STATUS_NOT_SUPPORTED;
         break;
     }

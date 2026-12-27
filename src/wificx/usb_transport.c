@@ -21,11 +21,9 @@ Mt7921uTriggerRecovery(
     PCSTR Reason
 )
 {
-    UNREFERENCED_PARAMETER(Reason); /* only traced, and release builds have no trace */
-
     /* BusHung stays set until the recovery has finished, so a failing recovery cannot re-arm itself. */
     if (InterlockedCompareExchange(&DevCtx->BusHung, MT7921U_BUS_HUNG, MT7921U_BUS_OK) == MT7921U_BUS_OK) {
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "%s, resetting the adapter\n", Reason);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "%s, resetting the adapter\n", Reason);
         WdfWorkItemEnqueue(DevCtx->RecoveryWorkItem);
     }
 }
@@ -92,6 +90,34 @@ Mt7921uSendVendorCtrlReq(
     return status;
 }
 
+/*
+ * The Wi-Fi function is the vendor-specific interface. On adapters with Bluetooth it is interface 3, behind
+ * the three Bluetooth interfaces; without Bluetooth, or below the USB composite driver, it is the only one.
+ */
+static WDFUSBINTERFACE
+Mt7921uFindWifiInterface(
+    _In_ PMT7921U_DEVICE_CONTEXT DevCtx
+)
+{
+    const BYTE count = WdfUsbTargetDeviceGetNumInterfaces(DevCtx->UsbDevice);
+
+    for (BYTE i = 0; i < count; i++) {
+        USB_INTERFACE_DESCRIPTOR desc;
+        WDFUSBINTERFACE usbInterface = WdfUsbTargetDeviceGetInterface(DevCtx->UsbDevice, i);
+
+        if (usbInterface == NULL) {
+            continue;
+        }
+        WdfUsbInterfaceGetDescriptor(usbInterface, 0, &desc);
+        if (mt7921u_is_wifi_interface(desc.bInterfaceClass, desc.bInterfaceSubClass, desc.bInterfaceProtocol)) {
+            Mt7921uTrace(DPFLTR_INFO_LEVEL, "Wi-Fi is USB interface %u, %u in total\n", desc.bInterfaceNumber, count);
+            return usbInterface;
+        }
+    }
+    Mt7921uTrace(DPFLTR_ERROR_LEVEL, "None of the %u USB interfaces is the Wi-Fi function\n", count);
+    return NULL;
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Mt7921uUsbInit(
@@ -116,6 +142,7 @@ Mt7921uUsbInit(
             &DevCtx->UsbDevice
         );
         if (!NT_SUCCESS(status)) {
+            Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot open the USB device: 0x%08X\n", status);
             return status;
         }
     }
@@ -126,17 +153,27 @@ Mt7921uUsbInit(
     DevCtx->DeviceInfo = mt7921u_lookup_usb_device(DevCtx->UsbVid, DevCtx->UsbPid);
 
     if (DevCtx->DeviceInfo == NULL) {
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Unknown adapter %04x:%04x\n", DevCtx->UsbVid, DevCtx->UsbPid);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Unknown adapter %04x:%04x\n", DevCtx->UsbVid, DevCtx->UsbPid);
         return STATUS_NOT_SUPPORTED;
     }
 
-    WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_SINGLE_INTERFACE(&selectParams);
+    DevCtx->UsbInterface = Mt7921uFindWifiInterface(DevCtx);
+    if (DevCtx->UsbInterface == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /* A configuration covers all interfaces. Those we do not use stay at alternate setting 0. */
+    if (WdfUsbTargetDeviceGetNumInterfaces(DevCtx->UsbDevice) == 1) {
+        WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_SINGLE_INTERFACE(&selectParams);
+    } else {
+        WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_MULTIPLE_INTERFACES(&selectParams, 0, NULL);
+    }
     status = WdfUsbTargetDeviceSelectConfig(DevCtx->UsbDevice, WDF_NO_OBJECT_ATTRIBUTES, &selectParams);
     if (!NT_SUCCESS(status)) {
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot select the USB configuration: 0x%08X\n", status);
         return status;
     }
 
-    DevCtx->UsbInterface = selectParams.Types.SingleInterface.ConfiguredUsbInterface;
     numPipes = WdfUsbInterfaceGetNumConfiguredPipes(DevCtx->UsbInterface);
 
     for (BYTE i = 0; i < numPipes; i++) {
@@ -163,9 +200,8 @@ Mt7921uUsbInit(
     }
 
     if (inIdx != MT_EP_IN_MAX || outIdx != MT_EP_OUT_MAX) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: Unexpected bulk endpoints: in=%u (need %u), out=%u (need %u)\n",
-            inIdx, MT_EP_IN_MAX, outIdx, MT_EP_OUT_MAX));
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Unexpected bulk endpoints: in=%u (need %u), out=%u (need %u)\n",
+                     inIdx, MT_EP_IN_MAX, outIdx, MT_EP_OUT_MAX);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -205,9 +241,7 @@ Mt7921uEvtReadersFailed(
 )
 {
     UNREFERENCED_PARAMETER(Pipe);
-    UNREFERENCED_PARAMETER(Status); /* only traced, as above */
-    UNREFERENCED_PARAMETER(UsbdStatus);
-    MT7921uTrace(DPFLTR_WARNING_LEVEL, "Bulk-IN reader failed: 0x%08X (USBD 0x%08X)\n", Status, (ULONG)UsbdStatus);
+    Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Bulk-IN reader failed: 0x%08X (USBD 0x%08X)\n", Status, (ULONG)UsbdStatus);
     return TRUE; /* reset the pipe and go on reading */
 }
 
@@ -458,7 +492,7 @@ Mt7921uMcuSubmit(
             if (mt7921u_mcu_parse_rxd(Cmd, DevCtx->McuRespBuf, DevCtx->McuRespLen, 0, &view) != MT_OK) {
                 status = STATUS_DEVICE_PROTOCOL_ERROR;
             } else if (mt7921u_mcu_check_response(Cmd, view.payload, view.payload_len) != MT_OK) {
-                MT7921uTrace(DPFLTR_ERROR_LEVEL, "Firmware refused command 0x%08x\n", Cmd);
+                Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Firmware refused command 0x%08x\n", Cmd);
                 status = STATUS_IO_DEVICE_ERROR;
             } else if (RespBuf != NULL) {
                 const size_t copyLen = min(RespCap, DevCtx->McuRespLen);
@@ -468,6 +502,14 @@ Mt7921uMcuSubmit(
                 }
             }
         }
+    }
+
+    if (!NT_SUCCESS(status)) {
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Firmware command 0x%08x, sequence %u: failed, 0x%08X\n",
+                     Cmd, DevCtx->McuTxSeq, status);
+    } else {
+        Mt7921uTrace(DPFLTR_TRACE_LEVEL, "Firmware command 0x%08x, sequence %u: ok, %u bytes back\n",
+                     Cmd, DevCtx->McuTxSeq, WaitResp ? (ULONG)DevCtx->McuRespLen : 0u);
     }
 
     RtlSecureZeroMemory(DevCtx->McuTxBuf, DevCtx->McuTxLen); /* may have carried a key */
@@ -526,6 +568,10 @@ Mt7921uOnMcuMessage(
     mt7921u_mcu_resp_view_t event;
     if (mt7921u_mcu_parse_rxd(0, Raw, Len, 0, &event) == MT_OK && mt7921u_mcu_is_unsolicited(&event)) {
         Mt7921uOnMcuEvent(DevCtx, &event);
+    } else {
+        Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Unexpected message from the firmware, %u bytes: %08x %08x %08x %08x\n",
+                     (ULONG)Len, mt_get_le32(Raw), (Len >= 28u) ? mt_get_le32(Raw + 24) : 0u,
+                     (Len >= 32u) ? mt_get_le32(Raw + 28) : 0u, (Len >= 36u) ? mt_get_le32(Raw + 32) : 0u);
     }
 }
 

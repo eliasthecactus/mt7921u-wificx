@@ -15,6 +15,21 @@ Mt7921uSleepMs(
     KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
+/* One line per bring-up step, so that a log shows how far a new adapter got. */
+static NTSTATUS
+Mt7921uStep(
+    _In_z_ PCSTR Name,
+    _In_ NTSTATUS Status
+)
+{
+    if (NT_SUCCESS(Status)) {
+        Mt7921uTrace(DPFLTR_INFO_LEVEL, "%s: ok\n", Name);
+    } else {
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "%s: failed, 0x%08X\n", Name, Status);
+    }
+    return Status;
+}
+
 static NTSTATUS
 Mt7921uPollReg32(
     _In_ PMT7921U_DEVICE_CONTEXT DevCtx,
@@ -152,7 +167,7 @@ Mt7921uLoadFirmwareFile(
         status = Mt7921uLoadFileFromDisk(name, OutData, OutSize);
     }
     if (!NT_SUCCESS(status)) {
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot load firmware file %s: 0x%08X\n", FileName, status);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Cannot load firmware file %s: 0x%08X\n", FileName, status);
     }
     return status;
 }
@@ -373,6 +388,9 @@ Mt7921uDownloadRegion(
     mt_put_le32(req + 4, Region->data_len);
     mt_put_le32(req + 8, Region->dl_mode);
 
+    Mt7921uTrace(DPFLTR_INFO_LEVEL, "Download %u bytes to 0x%08x, mode 0x%08x\n",
+                 Region->data_len, Region->target_addr, Region->dl_mode);
+
     const uint32_t cmd = Region->use_patch_start_cmd
         ? MT_MCU_CMD(MT_MCU_CMD_PATCH_START_REQ)
         : MT_MCU_CMD(MT_MCU_CMD_TARGET_ADDRESS_LEN_REQ);
@@ -423,10 +441,11 @@ Mt7921uDownloadPatch(
         return status;
     }
     if (sem == MT_PATCH_IS_DL) {
+        Mt7921uTrace(DPFLTR_INFO_LEVEL, "The ROM patch is already in place\n");
         return STATUS_SUCCESS; /* already in place */
     }
     if (sem != MT_PATCH_NOT_DL_SEM_SUCCESS) {
-        MT7921uTrace(DPFLTR_ERROR_LEVEL, "Patch semaphore not granted (%u)\n", sem);
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Patch semaphore not granted (%u)\n", sem);
         return STATUS_DEVICE_BUSY;
     }
 
@@ -499,6 +518,7 @@ Mt7921uLoadFirmwareAndBoot(
         DevCtx->FwLoaded = TRUE;
         (void)RtlStringCchPrintfA(DevCtx->FirmwareVersion, MT_ARRAY_SIZE(DevCtx->FirmwareVersion), "%.10s-%.15s",
                                   (const char *)ramImg.fw_ver, (const char *)ramImg.build_date);
+        Mt7921uTrace(DPFLTR_INFO_LEVEL, "Firmware %s runs\n", DevCtx->FirmwareVersion);
     }
 
 cleanup:
@@ -643,51 +663,48 @@ Mt7921uHardwareBringUp(
     uint32_t misc = 0;
     NTSTATUS status;
 
-    status = Mt7921uUsbReadReg32(DevCtx, MT_HW_CHIPID, &chipId);
+    status = Mt7921uStep("Read the chip ID", Mt7921uUsbReadReg32(DevCtx, MT_HW_CHIPID, &chipId));
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    status = Mt7921uUsbReadReg32(DevCtx, MT_HW_REV, &chipRev);
+    status = Mt7921uStep("Read the chip revision", Mt7921uUsbReadReg32(DevCtx, MT_HW_REV, &chipRev));
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
     DevCtx->ChipId = chipId;
     DevCtx->ChipRev = chipRev & 0xffu;
+    Mt7921uTrace(DPFLTR_INFO_LEVEL, "Adapter %04x:%04x, chip 0x%08x, revision 0x%08x\n",
+                 DevCtx->UsbVid, DevCtx->UsbPid, chipId, chipRev);
 
     /* Reset WFSYS if firmware was left running from a warm reboot */
     status = Mt7921uUsbReadReg32(DevCtx, MT_CONN_ON_MISC, &misc);
+    Mt7921uTrace(DPFLTR_INFO_LEVEL, "Firmware state 0x%08x (0x%08X)\n", misc, status);
     if (NT_SUCCESS(status) && (misc & MT_TOP_MISC2_FW_N9_RDY)) {
-        status = Mt7921uWfsysReset(DevCtx);
+        status = Mt7921uStep("Reset the Wi-Fi subsystem", Mt7921uWfsysReset(DevCtx));
         if (!NT_SUCCESS(status)) {
             return status;
         }
     }
 
-    status = Mt7921uUsbPowerOn(DevCtx);
+    status = Mt7921uStep("Send the power-on request", Mt7921uUsbPowerOn(DevCtx));
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    status = Mt7921uPollReg32(
-        DevCtx,
-        MT_CONN_ON_MISC,
-        MT_TOP_MISC2_FW_PWR_ON,
-        MT_TOP_MISC2_FW_PWR_ON,
-        500,
-        10
-    );
+    status = Mt7921uStep("Wait for power", Mt7921uPollReg32(
+        DevCtx, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON, MT_TOP_MISC2_FW_PWR_ON, 500, 10));
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    status = Mt7921uUsbStartPipes(DevCtx);
+    status = Mt7921uStep("Start the USB pipes", Mt7921uUsbStartPipes(DevCtx));
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    status = Mt7921uDmaInit(DevCtx, FALSE);
+    status = Mt7921uStep("Set up DMA", Mt7921uDmaInit(DevCtx, FALSE));
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -695,15 +712,15 @@ Mt7921uHardwareBringUp(
     /* The operation mode has to be set before the firmware download */
     (void)Mt7921uUsbWriteReg32(DevCtx, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
 
-    status = Mt7921uLoadFirmwareAndBoot(DevCtx);
+    status = Mt7921uStep("Load and start the firmware", Mt7921uLoadFirmwareAndBoot(DevCtx));
     if (NT_SUCCESS(status)) {
-        status = Mt7921uQueryCapabilities(DevCtx);
+        status = Mt7921uStep("Query the capabilities", Mt7921uQueryCapabilities(DevCtx));
     }
     if (NT_SUCCESS(status)) {
         if (mt_mac_is_zero(DevCtx->MacAddr)) {
             RtlCopyMemory(DevCtx->MacAddr, DevCtx->NicCap.mac_addr, 6u);
         }
-        status = Mt7921uMacInit(DevCtx);
+        status = Mt7921uStep("Set up the MAC", Mt7921uMacInit(DevCtx));
     }
     return status;
 }
@@ -750,12 +767,12 @@ Mt7921uEvtRecoveryWorkItem(
         NTSTATUS status = Mt7921uHardwareRestart(devCtx);
         if (NT_SUCCESS(status)) {
             devCtx->RecoveryFailures = 0;
-            MT7921uTrace(DPFLTR_WARNING_LEVEL, "Adapter recovered\n");
+            Mt7921uTrace(DPFLTR_WARNING_LEVEL, "Adapter recovered\n");
         } else {
             devCtx->RecoveryFailures++;
             devCtx->InD0 = FALSE;
             giveUp = TRUE;
-            MT7921uTrace(DPFLTR_ERROR_LEVEL, "Recovery failed: 0x%08X\n", status);
+            Mt7921uTrace(DPFLTR_ERROR_LEVEL, "Recovery failed: 0x%08X\n", status);
         }
     }
 

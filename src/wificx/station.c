@@ -994,7 +994,7 @@ Mt7921uStationTick(
     PMT7921U_STATION sta = DevCtx->Sta;
 
     if (sta->ScanTask.Active && Mt7921uNowMs() >= sta->ScanDeadlineMs) {
-        MT7921uTrace(DPFLTR_WARNING_LEVEL, "The firmware did not finish the scan\n");
+        Mt7921uTrace(DPFLTR_WARNING_LEVEL, "The firmware did not finish the scan\n");
         Mt7921uScanFinish(DevCtx, STATUS_SUCCESS, TRUE); /* what was found so far is still valid */
     }
 

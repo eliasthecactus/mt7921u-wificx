@@ -124,6 +124,7 @@
     <ClCompile Include="..\src\hw\rx_pool.c" />
     <!-- Windows ARM64 KMDF + NetAdapterCx + WiFiCx layer -->
     <ClCompile Include="..\src\wificx\driver.c" />
+    <ClCompile Include="..\src\wificx\trace.c" />
     <ClCompile Include="..\src\wificx\device.c" />
     <ClCompile Include="..\src\wificx\usb_transport.c" />
     <ClCompile Include="..\src\wificx\firmware_load.c" />

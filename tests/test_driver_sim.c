@@ -64,7 +64,7 @@ static uint64_t g_now = 10000000;        /* 100 ns */
 static WDF_PNPPOWER_EVENT_CALLBACKS g_pnp;
 static WIFI_DEVICE_CONFIG g_wifi;
 static NET_ADAPTER_DATAPATH_CALLBACKS g_datapath;
-static obj_t *g_dev, *g_adapter, *g_usb, *g_if, *g_pipes[8], *g_rxq, *g_txq;
+static obj_t *g_dev, *g_adapter, *g_usb, *g_ifs[4], *g_pipes[8], *g_rxq, *g_txq;
 static PMT7921U_DEVICE_CONTEXT D;
 static bool g_connected;
 static int g_failed_action;
@@ -72,16 +72,35 @@ static bool g_fw_files_missing;
 static uint8_t g_cur_mac[6];
 static bool g_verbose;
 
-void sim_trace(int component, int level, const char *format, ...)
+/* Every message gets formatted, so that the sanitizers see its arguments. */
+static bool g_etw_open;
+static char g_last_error[256];
+
+NTSTATUS EtwRegister(const GUID *provider, PVOID callback, PVOID context, REGHANDLE *h)
 {
-    va_list ap;
-    (void)component;
-    (void)level;
-    if (g_verbose) {
-        va_start(ap, format);
-        vprintf(format, ap);
-        va_end(ap);
+    (void)callback; (void)context;
+    assert(provider->Data1 != 0u && !g_etw_open);
+    g_etw_open = true;
+    *h = 7u;
+    return STATUS_SUCCESS;
+}
+NTSTATUS EtwUnregister(REGHANDLE h) { assert(h == 7u && g_etw_open); g_etw_open = false; return STATUS_SUCCESS; }
+BOOLEAN EtwProviderEnabled(REGHANDLE h, UCHAR level, uint64_t keyword) { (void)level; (void)keyword; return h == 7u && g_etw_open; }
+NTSTATUS EtwWriteString(REGHANDLE h, UCHAR level, uint64_t keyword, const GUID *activity, const WCHAR *text)
+{
+    (void)keyword; (void)activity;
+    assert(h == 7u && g_etw_open && level >= 2u && level <= 5u && text[0] != L'\0');
+    if (level == 2u) {
+        (void)snprintf(g_last_error, sizeof(g_last_error), "%ls", text);
     }
+    if (g_verbose) {
+        printf("[%u] %ls\n", level, text);
+    }
+    return STATUS_SUCCESS;
+}
+NTSTATUS RtlStringCbVPrintfA(char *d, size_t n, const char *fmt, va_list ap)
+{
+    return vsnprintf(d, n, fmt, ap) < (int)n ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
 }
 
 static obj_t *obj_new(WDF_OBJECT_ATTRIBUTES *a, obj_t *parent)
@@ -271,7 +290,7 @@ NTSTATUS ZwClose(HANDLE h)
 NTSTATUS WdfDriverCreate(PDRIVER_OBJECT d, PCUNICODE_STRING p, PWDF_OBJECT_ATTRIBUTES a, WDF_DRIVER_CONFIG *c, WDFDRIVER *o)
 {
     (void)d; (void)p; (void)a; (void)o;
-    assert(c->EvtDriverDeviceAdd == Mt7921uEvtDriverDeviceAdd);
+    assert(c->EvtDriverDeviceAdd == Mt7921uEvtDriverDeviceAdd && c->EvtDriverUnload == Mt7921uEvtDriverUnload);
     return STATUS_SUCCESS;
 }
 void WdfDeviceInitSetPnpPowerEventCallbacks(PWDFDEVICE_INIT i, WDF_PNPPOWER_EVENT_CALLBACKS *c) { (void)i; g_pnp = *c; }
@@ -572,12 +591,19 @@ static void usb_out(int ep, const uint8_t *d, size_t len)
     }
 }
 
+/* Two layouts exist: Wi-Fi alone, or Bluetooth on interfaces 0 to 2 and Wi-Fi on 3 */
+static bool g_composite;
+static bool g_configured;
+static int num_interfaces(void) { return g_composite ? 4 : 1; }
+
 NTSTATUS WdfUsbTargetDeviceCreateWithParameters(WDFDEVICE d, WDF_USB_DEVICE_CREATE_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFUSBDEVICE *u)
 {
     (void)c;
     assert(g_usb == NULL);
     *u = g_usb = obj_new(a, d);
-    g_if = obj_new(NULL, g_usb);
+    for (int i = 0; i < num_interfaces(); i++) {
+        g_ifs[i] = obj_new(NULL, g_usb);
+    }
     for (int i = 0; i < 8; i++) {
         g_pipes[i] = obj_new(NULL, g_usb);
         g_pipes[i]->in = i < 2;
@@ -587,14 +613,40 @@ NTSTATUS WdfUsbTargetDeviceCreateWithParameters(WDFDEVICE d, WDF_USB_DEVICE_CREA
     return STATUS_SUCCESS;
 }
 void WdfUsbTargetDeviceGetDeviceDescriptor(WDFUSBDEVICE u, USB_DEVICE_DESCRIPTOR *d) { (void)u; d->idVendor = 0x0e8du; d->idProduct = 0x7961u; }
+BYTE WdfUsbTargetDeviceGetNumInterfaces(WDFUSBDEVICE u) { (void)u; return (BYTE)num_interfaces(); }
+WDFUSBINTERFACE WdfUsbTargetDeviceGetInterface(WDFUSBDEVICE u, BYTE index) { (void)u; assert(index < num_interfaces()); return g_ifs[index]; }
+void WdfUsbInterfaceGetDescriptor(WDFUSBINTERFACE i, BYTE setting, USB_INTERFACE_DESCRIPTOR *d)
+{
+    static const USB_INTERFACE_DESCRIPTOR wifi = { 0u, 0xffu, 0xffu, 0xffu };
+    static const USB_INTERFACE_DESCRIPTOR bluetooth = { 0u, 0xe0u, 0x01u, 0x01u };
+    int n = 0;
+    assert(setting == 0u);
+    while (g_ifs[n] != i) {
+        n++;
+    }
+    *d = (n == num_interfaces() - 1) ? wifi : bluetooth;
+    d->bInterfaceNumber = (BYTE)n;
+}
 NTSTATUS WdfUsbTargetDeviceSelectConfig(WDFUSBDEVICE u, PWDF_OBJECT_ATTRIBUTES a, WDF_USB_DEVICE_SELECT_CONFIG_PARAMS *p)
 {
     (void)u; (void)a;
-    p->Types.SingleInterface.ConfiguredUsbInterface = g_if;
+    if (!p->Multiple && num_interfaces() != 1) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    g_configured = true;
     return STATUS_SUCCESS;
 }
-BYTE WdfUsbInterfaceGetNumConfiguredPipes(WDFUSBINTERFACE i) { (void)i; return 8; }
-WDFUSBPIPE WdfUsbInterfaceGetConfiguredPipe(WDFUSBINTERFACE i, BYTE n, WDF_USB_PIPE_INFORMATION *p) { (void)i; p->PipeType = WdfUsbPipeTypeBulk; return g_pipes[n]; }
+BYTE WdfUsbInterfaceGetNumConfiguredPipes(WDFUSBINTERFACE i)
+{
+    assert(g_configured);
+    return (i == g_ifs[num_interfaces() - 1]) ? 9 : 3;
+}
+WDFUSBPIPE WdfUsbInterfaceGetConfiguredPipe(WDFUSBINTERFACE i, BYTE n, WDF_USB_PIPE_INFORMATION *p)
+{
+    assert(i == g_ifs[num_interfaces() - 1]);
+    p->PipeType = (n < 8) ? WdfUsbPipeTypeBulk : WdfUsbPipeTypeInterrupt; /* endpoint 0x86, not used */
+    return g_pipes[(n < 8) ? n : 0];
+}
 void WdfUsbTargetPipeSetNoMaximumPacketSizeCheck(WDFUSBPIPE p) { (void)p; }
 BOOLEAN WdfUsbTargetPipeIsInEndpoint(WDFUSBPIPE p) { return p->in; }
 BOOLEAN WdfUsbTargetPipeIsOutEndpoint(WDFUSBPIPE p) { return !p->in; }
@@ -1173,6 +1225,7 @@ static void start_driver(void)
     /* Without firmware files the start fails cleanly and can be repeated. */
     g_fw_files_missing = true;
     assert(!NT_SUCCESS(g_pnp.EvtDevicePrepareHardware(g_dev, NULL, NULL)));
+    assert(strncmp(g_last_error, "Cannot start the adapter: 0x", 28u) == 0); /* what a user finds in the log */
     run(0);
     g_fw_files_missing = false;
 
@@ -1625,12 +1678,16 @@ static void stop_driver(void)
     run(1000u);
     WdfObjectDelete(g_dev);
     assert(g_allocs == 0 && g_objs == NULL);
+    Mt7921uEvtDriverUnload(NULL);
+    assert(!g_etw_open);
 }
 
 int main(int argc, char **argv)
 {
-    (void)argv;
-    g_verbose = argc > 1;
+    for (int i = 1; i < argc; i++) {
+        g_composite = g_composite || strcmp(argv[i], "composite") == 0;
+        g_verbose = g_verbose || strcmp(argv[i], "-v") == 0;
+    }
     start_driver();
     test_scan();
     test_wpa2_session();

@@ -113,4 +113,5 @@ if (NOT MSVC)
         -UNDEBUG -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-multichar -Wno-four-char-constants
     )
     add_test(NAME driver_simulation COMMAND test_driver_sim)
+    add_test(NAME driver_simulation_composite COMMAND test_driver_sim composite)
 endif()

@@ -17,37 +17,41 @@ PnpLockdown = 1
 
 ;-----------------------------------------------------------------------------
 ; Supported MT7921U / MT7902U USB Hardware IDs (Windows 11+ ARM64)
+;
+; Without Bluetooth the adapter has one USB interface and only the plain ID.
+; With Bluetooth, interfaces 0 to 2 are Bluetooth and 3 is Wi-Fi. The plain ID then takes the whole
+; adapter, without Bluetooth. MI_03 applies when Windows' "USB Composite Device" driver runs below.
 ;-----------------------------------------------------------------------------
 [MT7921U_Devices.NTARM64.10.0...22000]
 %MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961
-%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961&MI_00
+%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961&MI_03
 %MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902
-%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902&MI_00
+%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902&MI_03
 %MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211
-%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211&MI_00
+%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211&MI_03
 %MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060
-%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060&MI_00
+%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060&MI_03
 %MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065
-%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065&MI_00
+%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065&MI_03
 %MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107
-%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107&MI_00
+%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107&MI_03
 
 ;-----------------------------------------------------------------------------
 ; Supported MT7921U / MT7902U USB Hardware IDs (Windows 11+ x64)
 ;-----------------------------------------------------------------------------
 [MT7921U_Devices.NTamd64.10.0...22000]
 %MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961
-%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961&MI_00
+%MT7921U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7961&MI_03
 %MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902
-%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902&MI_00
+%MT7902U.Generic.Desc%  = MT7921U_Install, USB\VID_0E8D&PID_7902&MI_03
 %MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211
-%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211&MI_00
+%MT7921U.Comfast.Desc%  = MT7921U_Install, USB\VID_3574&PID_6211&MI_03
 %MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060
-%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060&MI_00
+%MT7921U.A8000.Desc%    = MT7921U_Install, USB\VID_0846&PID_9060&MI_03
 %MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065
-%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065&MI_00
+%MT7921U.A7500.Desc%    = MT7921U_Install, USB\VID_0846&PID_9065&MI_03
 %MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107
-%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107&MI_00
+%MT7921U.TPLink.Desc%   = MT7921U_Install, USB\VID_35BC&PID_0107&MI_03
 
 [SourceDisksNames]
 1 = %DiskName%,,,""

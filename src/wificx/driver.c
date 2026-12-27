@@ -8,6 +8,7 @@
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Mt7921uEvtDriverDeviceAdd)
+#pragma alloc_text(PAGE, Mt7921uEvtDriverUnload)
 #endif
 
 _Use_decl_annotations_
@@ -20,7 +21,10 @@ DriverEntry(
     WDF_DRIVER_CONFIG config;
     NTSTATUS status;
 
+    Mt7921uTraceStart();
+
     WDF_DRIVER_CONFIG_INIT(&config, Mt7921uEvtDriverDeviceAdd);
+    config.EvtDriverUnload = Mt7921uEvtDriverUnload;
     config.DriverPoolTag = MT7921U_POOL_TAG;
 
     status = WdfDriverCreate(
@@ -32,11 +36,22 @@ DriverEntry(
     );
 
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: WdfDriverCreate failed: 0x%08X\n", status));
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "WdfDriverCreate failed: 0x%08X\n", status);
+        Mt7921uTraceStop(); /* no unload callback follows */
     }
 
     return status;
+}
+
+_Use_decl_annotations_
+VOID
+Mt7921uEvtDriverUnload(
+    WDFDRIVER Driver
+)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    PAGED_CODE();
+    Mt7921uTraceStop();
 }
 
 _Use_decl_annotations_
@@ -157,16 +172,14 @@ Mt7921uEvtDriverDeviceAdd(
     /* Step 1: Initialize NetAdapterCx on WDFDEVICE_INIT */
     status = NetDeviceInitConfig(DeviceInit);
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: NetDeviceInitConfig failed: 0x%08X\n", status));
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "NetDeviceInitConfig failed: 0x%08X\n", status);
         return status;
     }
 
     /* Step 2: Initialize WiFiCx on the same WDFDEVICE_INIT */
     status = WifiDeviceInitConfig(DeviceInit);
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: WifiDeviceInitConfig failed: 0x%08X\n", status));
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "WifiDeviceInitConfig failed: 0x%08X\n", status);
         return status;
     }
 
@@ -183,8 +196,7 @@ Mt7921uEvtDriverDeviceAdd(
     deviceAttributes.EvtCleanupCallback = Mt7921uEvtDeviceContextCleanup;
     status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &wdfDevice);
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: WdfDeviceCreate failed: 0x%08X\n", status));
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "WdfDeviceCreate failed: 0x%08X\n", status);
         return status;
     }
 
@@ -212,8 +224,7 @@ Mt7921uEvtDriverDeviceAdd(
 
     status = WifiDeviceInitialize(wdfDevice, &wifiConfig);
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
-            "mt7921u: WifiDeviceInitialize failed: 0x%08X\n", status));
+        Mt7921uTrace(DPFLTR_ERROR_LEVEL, "WifiDeviceInitialize failed: 0x%08X\n", status);
         return status;
     }
 

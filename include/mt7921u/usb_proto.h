@@ -83,6 +83,12 @@ const mt7921u_usb_device_info_t *mt7921u_lookup_usb_device(uint16_t vid, uint16_
 /* Return the total count of known USB VID/PID entries and table pointer. */
 const mt7921u_usb_device_info_t *mt7921u_get_usb_device_table(size_t *out_count);
 
+/* The Wi-Fi function has the vendor-specific class code; the Bluetooth interfaces have a different one. */
+static inline bool mt7921u_is_wifi_interface(uint8_t if_class, uint8_t if_subclass, uint8_t if_protocol)
+{
+    return if_class == 0xffu && if_subclass == 0xffu && if_protocol == 0xffu;
+}
+
 /* Build EP0 vendor control requests for MT7921U register & power-on operations. */
 void mt7921u_build_reg_read_req(uint32_t addr, mt7921u_usb_ctrl_req_t *out_req);
 void mt7921u_build_reg_write_req(uint32_t addr, uint32_t value, mt7921u_usb_ctrl_req_t *out_req);
