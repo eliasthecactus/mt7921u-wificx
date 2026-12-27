@@ -59,44 +59,23 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Windows accepts the package into its driver store, and the scripts work. No adapter is present, so the
-  # driver does not start.
-  stage:
+  # Installs, loads, unloads and removes the driver on a real Windows. No adapter is present.
+  load:
     needs: package
     runs-on: windows-2025
+    timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: mt7921u-x64-${{ inputs.configuration }}
           path: package
-      - name: Add the package to the driver store
+      - name: Check the signatures
         run: |
           foreach ($f in 'mt7921u.sys', 'mt7921u.cat') {
             $s = Get-AuthenticodeSignature "package\$f"
             "$f signed by $($s.SignerCertificate.Subject)"
             if (-not $s.SignerCertificate) { throw "$f is not signed" }
           }
-          foreach ($store in 'Root', 'TrustedPublisher') {
-            Import-Certificate package\mt7921u.cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
-          }
-          pnputil /add-driver package\mt7921u.inf
-          if ($LASTEXITCODE) { throw "pnputil: $LASTEXITCODE" }
-          $dir = Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Directory -Filter 'mt7921u.inf_*'
-          $names = (Get-ChildItem $dir.FullName).Name
-          $names
-          if (@($names -like 'WIFI_*.bin').Count -ne 4 -or $names -notcontains 'mt7921u.sys') { throw 'files are missing in the driver store' }
-      - name: install.ps1 refuses a machine that is not prepared
-        run: |
-          $out = powershell -NoProfile -ExecutionPolicy Bypass -File package\install.ps1 6>&1 | Out-String
-          $code = $LASTEXITCODE
-          $out
-          if ($code -ne 1 -or $out -notmatch 'STOP: (Secure Boot is on|Test signing is not active)') { throw "unexpected result $code" }
-          exit 0
-      - name: uninstall.ps1 removes everything
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File package\uninstall.ps1
-          if ($LASTEXITCODE) { throw "uninstall.ps1: $LASTEXITCODE" }
-          $thumbprint = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 (Resolve-Path package\mt7921u.cer).Path).Thumbprint
-          $left = @(Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object Thumbprint -eq $thumbprint)
-          $left += @(Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Directory -Filter 'mt7921u.inf_*')
-          if ($left) { throw "still there: $left" }
+      - name: Install, load, unload and remove the driver
+        run: tests\test_driver_load.ps1 -Package package
